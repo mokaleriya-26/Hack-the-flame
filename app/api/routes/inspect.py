@@ -1,43 +1,36 @@
-"""POST /inspect route (Milestone 1 contract shell)."""
+"""POST /inspect route delegating to InspectService."""
 
 from __future__ import annotations
 
-import logging
+from fastapi import APIRouter, Depends
 
-from fastapi import APIRouter
-from fastapi.responses import JSONResponse
-
-from app.api.schemas import ErrorDetail, ErrorResponse, InspectRequest, InspectResponse
+from app.api.dependencies import get_inspect_service
+from app.api.schemas import ErrorResponse, InspectRequest, InspectResponse
+from app.services.inspect_service import InspectService
 
 router = APIRouter(tags=["agent-search"])
-logger = logging.getLogger("flame.routes.inspect")
 
 
 @router.post(
     "/inspect",
     response_model=InspectResponse,
     responses={
-        400: {"model": ErrorResponse},
-        501: {"model": ErrorResponse},
+        400: {"model": ErrorResponse, "description": "Invalid request payload."},
+        403: {"model": ErrorResponse, "description": "Source blocked or restricted."},
+        500: {"model": ErrorResponse, "description": "Internal or size-limit error."},
+        501: {"model": ErrorResponse, "description": "Not yet implemented (Phase 2 placeholder)."},
     },
     summary="List addressable sections, tables, or charts from a page (agent-search/1)",
+    description=(
+        "Validates an `agent-search/1` inspection request and delegates to `InspectService`. "
+        "Returns up to 200 compact slices and warnings without dumping full page text "
+        "(max 64 KiB). Currently returns HTTP 501 `unsupported` until fetching and slicing "
+        "are connected."
+    ),
 )
-async def inspect_page(payload: InspectRequest) -> JSONResponse:
-    """Validate an agent-search/1 `/inspect` request.
-
-    Milestone 1 validates the contract and explicitly reports `unsupported`
-    until webpage fetching and slicing are implemented in Milestone 3.
-    """
-    logger.info(
-        "POST /inspect validated | url=%s | query_len=%d | has_account=%s",
-        payload.url,
-        len(payload.query),
-        payload.account is not None,
-    )
-    error = ErrorResponse(
-        error=ErrorDetail(
-            code="unsupported",
-            message="/inspect is not implemented yet (Milestone 1 foundation).",
-        )
-    )
-    return JSONResponse(status_code=501, content=error.model_dump())
+async def inspect_page(
+    payload: InspectRequest,
+    service: InspectService = Depends(get_inspect_service),
+) -> InspectResponse:
+    """Delegate `/inspect` to the configured `InspectService`."""
+    return await service.inspect(payload)

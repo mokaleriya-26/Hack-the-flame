@@ -35,6 +35,13 @@ class Settings(BaseSettings):
     request_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
     user_agent: str = "FlameAgentSearch/0.1 (+https://github.com/mokaleriya-26/Hack-the-flame)"
 
+    # Cache & response bounds (used starting in Phase 3+)
+    cache_enabled: bool = True
+    cache_ttl_seconds: int = Field(default=300, ge=0)
+    cache_db_path: Path = Path("data/cache.db")
+    max_find_results: int = Field(default=10, ge=1, le=10)
+    max_outline_slices: int = Field(default=200, ge=1, le=200)
+
     # Optional external API keys (never required for core functionality)
     openai_api_key: str | None = Field(default=None, repr=False)
     gemini_api_key: str | None = Field(default=None, repr=False)
@@ -52,6 +59,10 @@ class Settings(BaseSettings):
     @property
     def resolved_log_dir(self) -> Path:
         return self.resolve_path(self.log_dir)
+
+    @property
+    def resolved_cache_db_path(self) -> Path:
+        return self.resolve_path(self.cache_db_path)
 
     def ensure_directories(self) -> None:
         """Create required runtime directories safely on Windows and macOS."""

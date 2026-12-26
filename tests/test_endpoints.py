@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import logging
-
 import pytest
 from fastapi.testclient import TestClient
 
@@ -71,32 +69,32 @@ def test_no_trailing_slash_redirects(client: TestClient) -> None:
 
 
 def test_account_credentials_never_appear_in_logs(
-    client: TestClient, caplog: pytest.LogCaptureFixture
-) -> None:
+    client: TestClient, flame_log_stream
+) -> None:  # type: ignore[no-untyped-def]
     secret_user = "benchmark_user_do_not_log"
     secret_pass = "super_secret_password_12345"
     secret_cookie = "session=secret_cookie_value_999"
 
-    with caplog.at_level(logging.DEBUG, logger="flame"):
-        response = client.post(
-            "/inspect",
-            json={
-                "contract": "agent-search/1",
-                "url": "https://site-test.sites.hack.produck.dev/topic/1",
-                "query": "pump trips",
-                "account": {
-                    "username": secret_user,
-                    "password": secret_pass,
-                    "login_url": "https://site-test.sites.hack.produck.dev/login",
-                    "cookie": secret_cookie,
-                },
+    response = client.post(
+        "/inspect",
+        json={
+            "contract": "agent-search/1",
+            "url": "https://site-test.sites.hack.produck.dev/topic/1",
+            "query": "pump trips",
+            "account": {
+                "username": secret_user,
+                "password": secret_pass,
+                "login_url": "https://site-test.sites.hack.produck.dev/login",
+                "cookie": secret_cookie,
             },
-        )
+        },
+    )
     assert response.status_code == 501
-    combined_logs = " ".join(record.getMessage() for record in caplog.records)
-    assert secret_user not in combined_logs
-    assert secret_pass not in combined_logs
-    assert secret_cookie not in combined_logs
+    captured = flame_log_stream.getvalue()
+    assert "path=/inspect" in captured
+    assert secret_user not in captured
+    assert secret_pass not in captured
+    assert secret_cookie not in captured
 
 
 def test_byte_limit_and_token_helpers() -> None:

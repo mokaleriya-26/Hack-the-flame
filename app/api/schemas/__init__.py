@@ -21,13 +21,26 @@ from app.api.schemas.contract import (
     WarningCode,
     WarningItem,
 )
+from app.api.schemas.internal import (
+    ExtractedContent,
+    PageOutline,
+    SourceMetadata,
+)
+
+# Convenience aliases matching Phase 2 conceptual names (same underlying classes)
+SearchResult = FindResult
+PageSection = SliceSummary
+PageWarning = WarningItem
+APIError = ErrorResponse
 
 __all__ = [
+    "APIError",
     "CONTRACT_VERSION",
     "AccountCredentials",
     "ErrorCode",
     "ErrorDetail",
     "ErrorResponse",
+    "ExtractedContent",
     "FindRequest",
     "FindResponse",
     "FindResult",
@@ -37,9 +50,14 @@ __all__ = [
     "InspectResponse",
     "OpenRequest",
     "OpenResponse",
+    "PageOutline",
+    "PageSection",
+    "PageWarning",
+    "SearchResult",
     "SliceKind",
     "SliceSummary",
     "SourceHint",
+    "SourceMetadata",
     "WarningCode",
     "WarningItem",
 ]

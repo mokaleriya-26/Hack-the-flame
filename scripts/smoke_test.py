@@ -55,7 +55,7 @@ def run_smoke_test(base_url: str, timeout: float = 5.0) -> int:
             if resp.status_code == 200:
                 print(f"[PASS] POST {path} -> HTTP 200 (implemented)")
             elif resp.status_code == 501 and body.get("error", {}).get("code") == "unsupported":
-                print(f"[PASS] POST {path} -> HTTP 501 unsupported (Milestone 1 contract shell)")
+                print(f"[PASS] POST {path} -> HTTP 501 unsupported (Phase 2 placeholder)")
             else:
                 failures.append(f"POST {path} returned unexpected HTTP {resp.status_code}: {body}")
 

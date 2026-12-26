@@ -90,6 +90,12 @@ class ErrorResponse(BaseModel):
     error: ErrorDetail
 
 
+def _validate_non_blank(value: str, field_name: str) -> str:
+    if not value or not value.strip():
+        raise ValueError(f"{field_name} must not be empty or whitespace-only.")
+    return value
+
+
 class FindRequest(BaseModel):
     """POST /find request body."""
 
@@ -101,6 +107,11 @@ class FindRequest(BaseModel):
     freshness: FreshnessFilter | None = None
     source: SourceHint | None = None
     account: AccountCredentials | None = Field(default=None, repr=False)
+
+    @field_validator("query")
+    @classmethod
+    def check_query(cls, value: str) -> str:
+        return _validate_non_blank(value, "query")
 
 
 class FindResult(BaseModel):
@@ -175,6 +186,11 @@ class OpenRequest(BaseModel):
     @classmethod
     def check_url(cls, value: str) -> str:
         return _validate_http_url(value)
+
+    @field_validator("slice_id")
+    @classmethod
+    def check_slice_id(cls, value: str) -> str:
+        return _validate_non_blank(value, "slice_id")
 
 
 class OpenResponse(BaseModel):

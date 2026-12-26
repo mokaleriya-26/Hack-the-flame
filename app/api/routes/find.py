@@ -1,45 +1,34 @@
-"""POST /find route (Milestone 1 contract shell)."""
+"""POST /find route delegating to FindService."""
 
 from __future__ import annotations
 
-import logging
+from fastapi import APIRouter, Depends
 
-from fastapi import APIRouter
-from fastapi.responses import JSONResponse
-
-from app.api.schemas import ErrorDetail, ErrorResponse, FindRequest, FindResponse
+from app.api.dependencies import get_find_service
+from app.api.schemas import ErrorResponse, FindRequest, FindResponse
+from app.services.find_service import FindService
 
 router = APIRouter(tags=["agent-search"])
-logger = logging.getLogger("flame.routes.find")
 
 
 @router.post(
     "/find",
     response_model=FindResponse,
     responses={
-        400: {"model": ErrorResponse},
-        501: {"model": ErrorResponse},
+        400: {"model": ErrorResponse, "description": "Invalid request payload."},
+        500: {"model": ErrorResponse, "description": "Internal or size-limit error."},
+        501: {"model": ErrorResponse, "description": "Not yet implemented (Phase 2 placeholder)."},
     },
     summary="Discover and rank relevant web sources (agent-search/1)",
+    description=(
+        "Validates an `agent-search/1` discovery request and delegates to `FindService`. "
+        "Returns up to 10 ranked HTTP(S) results (max 64 KiB). Currently returns HTTP 501 "
+        "`unsupported` until the discovery and ranking engines are connected."
+    ),
 )
-async def find_sources(payload: FindRequest) -> JSONResponse:
-    """Validate an agent-search/1 `/find` request.
-
-    Milestone 1 validates the contract and explicitly reports `unsupported`
-    until the discovery and ranking pipeline is implemented in Milestone 2.
-    """
-    logger.info(
-        "POST /find validated | query_len=%d | has_role=%s | has_freshness=%s | has_source=%s | has_account=%s",
-        len(payload.query),
-        payload.role is not None,
-        payload.freshness is not None,
-        payload.source is not None,
-        payload.account is not None,
-    )
-    error = ErrorResponse(
-        error=ErrorDetail(
-            code="unsupported",
-            message="/find is not implemented yet (Milestone 1 foundation).",
-        )
-    )
-    return JSONResponse(status_code=501, content=error.model_dump())
+async def find_sources(
+    payload: FindRequest,
+    service: FindService = Depends(get_find_service),
+) -> FindResponse:
+    """Delegate `/find` to the configured `FindService`."""
+    return await service.find(payload)
