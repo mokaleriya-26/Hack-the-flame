@@ -80,6 +80,16 @@ def detect_login_wall(
                 return True
     if _LOGIN_TEXT_RE.search(visible_text) and len(visible_text) < 1800:
         return True
+    # Strip layout chrome (<nav>, <footer>, <header>, <aside>) so heavy site menus
+    # do not mask a short soft login wall inside main/article content.
+    if _LOGIN_TEXT_RE.search(visible_text):
+        main_soup = BeautifulSoup(html, "html.parser")
+        for chrome in main_soup(["nav", "footer", "header", "aside", "script", "style", "noscript"]):
+            chrome.decompose()
+        primary = main_soup.find("main") or main_soup.find("article") or main_soup
+        meaningful_text = primary.get_text(" ", strip=True)
+        if meaningful_text and _LOGIN_TEXT_RE.search(meaningful_text) and len(meaningful_text) < 1800:
+            return True
     return False
 
 

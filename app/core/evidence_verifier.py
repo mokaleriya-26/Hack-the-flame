@@ -299,7 +299,10 @@ class DefaultEvidenceVerifier:
                 r"prohibited|includes?|included|charges?|charged|contains?|contained|"
                 r"offers?|offered|provides?|provided|covers?|covered|accepts?|accepted|"
                 r"enables?|enabled|permits?|permitted|grants?|granted|applies?|applied|"
-                r"guarantees?|guaranteed|declares?|declared|expires?|expired)\b",
+                r"guarantees?|guaranteed|declares?|declared|expires?|expired|"
+                r"announces?|announced|confirms?|confirmed|launch(?:es|ed)?|releases?|released|"
+                r"discloses?|disclosed|reports?|reported|approves?|approved|adopts?|adopted|"
+                r"bans?|banned|repeals?|repealed|amends?|amended|expands?|expanded)\b",
                 query,
                 re.I,
             ):

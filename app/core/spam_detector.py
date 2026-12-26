@@ -99,6 +99,21 @@ class SpamDetector:
                 score += min(0.25, 0.12 * repeated)
                 signals.append("repetitive_phrases")
 
+        # 2b. Conservative repeated-bigram stuffing in short titles/snippets (e.g. SEO spam).
+        if 12 <= len(tokens) <= 80 and not is_structured_notice:
+            _bg_stop = {"the", "and", "for", "with", "that", "this", "from", "are", "was", "you", "your", "can", "will", "not", "but", "into", "about", "our", "all"}
+            bigrams = [
+                (tokens[i], tokens[i + 1])
+                for i in range(len(tokens) - 1)
+                if tokens[i] not in _bg_stop and tokens[i + 1] not in _bg_stop and tokens[i] != tokens[i + 1]
+            ]
+            if bigrams:
+                bg_counts = Counter(bigrams)
+                top_bg_count = bg_counts.most_common(1)[0][1]
+                if top_bg_count >= 3 and (top_bg_count * 2) / len(tokens) >= 0.18:
+                    score += min(0.26, 0.06 * top_bg_count)
+                    signals.append("bigram_stuffing")
+
         # 3. Clickbait / hype title patterns
         if _CLICKBAIT_RE.search(title) or _EXCESSIVE_PUNCT_RE.search(title):
             score += 0.22

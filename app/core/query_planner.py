@@ -45,7 +45,12 @@ _LEAD_QUESTION_RE = re.compile(
     re.IGNORECASE,
 )
 _BRIDGE_REL_RE = re.compile(
-    r"^(.{8,}?)\s+(?:of\s+)?(?:the\s+([a-z][a-z0-9\s-]{2,28}?))\s+(?:that|which|who)\s+(.{6,})$",
+    r"^(.{8,}?)\s+(?:of\s+)?(?:the\s+([a-z][a-z0-9\s-]{2,28}?))\s+(?:that|which|who|where)\s+(.{6,})$",
+    re.IGNORECASE,
+)
+_BRIDGE_PREP_RE = re.compile(
+    r"^(.{6,}?)\s+(?:of\s+)?(?:the\s+(company|organization|firm|group|studio|team|startup|platform|subsidiary|maker|creator|developer|publisher|author|founder))\s+"
+    r"(?:behind|responsible\s+for)\s+([A-Za-z0-9][A-Za-z0-9\s.'-]{1,40}?)(?:\s+(?:born|founded|located|headquartered|based|created|launched|released|acquired).*)?$",
     re.IGNORECASE,
 )
 _BRIDGE_PARTICIPIAL_RE = re.compile(
@@ -289,9 +294,11 @@ class LightweightQueryPlanner:
                         subqueries = candidate_sqs[: self.max_subqueries]
                         reason = "multi_fact_clause"
 
-        # 6. Sequential bridge questions with an embedded relative or participial clause
-        #    (e.g., "Who founded the company that acquired Slack in 2021?" or
-        #     "Which subsidiary of Alphabet operates the video platform launched in 2005?").
+        # 6. Sequential bridge questions with an embedded relative, participial, or prepositional clause
+        #    (e.g., "Who founded the company that acquired Slack in 2021?",
+        #     "Which subsidiary of Alphabet operates the video platform launched in 2005?",
+        #     "Which river flows through the capital of the country where the 2024 Olympics were held?",
+        #     "What year was the CEO of the company behind ChatGPT born?").
         if not subqueries:
             bridge_match = _BRIDGE_REL_RE.match(primary.rstrip(" ?")) or _BRIDGE_PARTICIPIAL_RE.match(primary.rstrip(" ?"))
             if bridge_match:
@@ -304,6 +311,18 @@ class LightweightQueryPlanner:
                     if sq_inner and sq_outer:
                         subqueries = [sq_inner, sq_outer]
                         reason = "bridge_hop"
+            else:
+                prep_match = _BRIDGE_PREP_RE.match(primary.rstrip(" ?"))
+                if prep_match:
+                    outer_part = _clean_text(prep_match.group(1))
+                    bridge_noun = _clean_text(prep_match.group(2))
+                    anchor_entity = _clean_text(prep_match.group(3))
+                    if bridge_noun and anchor_entity:
+                        sq_inner = _make_subquery(f"{bridge_noun} behind {anchor_entity}", reason="bridge_inner_hop")
+                        sq_outer = _make_subquery(f"{outer_part} {bridge_noun}", reason="bridge_outer_hop")
+                        if sq_inner and sq_outer:
+                            subqueries = [sq_inner, sq_outer]
+                            reason = "bridge_hop"
 
         # Deduplicate subqueries preserving order and enforce hard cap.
         deduped_sqs: list[SubQuery] = []
