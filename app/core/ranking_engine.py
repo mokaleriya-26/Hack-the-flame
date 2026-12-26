@@ -356,9 +356,24 @@ class BM25RankingEngine:
 
             bm25_score = norm_bm25[idx]
             has_query_match = raw_bm25[idx] > 0.0
+            # Penalize candidates that omit explicit numeric identifiers requested in the query
+            # (e.g., RFC 9110 vs RFC 10008, FY2019 vs FY2023, v4 vs v2) — generic across domains.
+            query_num_ids = [t for t in query_terms if t.isdigit() and len(t) >= 3]
+            if query_num_ids and has_query_match:
+                haystack_num = f"{candidate.title} {path_text} {candidate.snippet}".lower()
+                if not all(re.search(rf"(?<!\d){re.escape(nid)}(?!\d)", haystack_num) for nid in query_num_ids):
+                    bm25_score = round(bm25_score * 0.65, 4)
+
             if processed_query.expanded_terms and has_query_match:
                 role_cov, role_matches = _role_relevance_score(processed_query.expanded_terms, role_text_lower)
-                role_score = round(0.55 * role_cov + 0.45 * norm_role_bm25[idx], 4)
+                raw_role_score = 0.55 * role_cov + 0.45 * norm_role_bm25[idx]
+                # When a query specifies explicit numeric identifiers (e.g., RFC 9110),
+                # damp role boost by base query relevance so tangential pages with buzzwords
+                # cannot hijack #1 over an exact primary specification.
+                if query_num_ids:
+                    role_score = round(raw_role_score * (0.45 + 0.55 * bm25_score), 4)
+                else:
+                    role_score = round(raw_role_score, 4)
             else:
                 role_score, role_matches = 0.0, []
             phrase_score = _phrase_match_score(processed_query, doc_text_lower)
@@ -397,21 +412,40 @@ class BM25RankingEngine:
                 body_text=candidate.body_text,
             )
 
-            # When a role is explicitly supplied, shift a modest share toward role specificity
-            # while keeping BM25 gating so irrelevant docs can never win.
-            eff_w_rel = w.relevance * 0.85 if processed_query.expanded_terms else w.relevance
-            eff_w_role = w.role * 1.25 if processed_query.expanded_terms else w.role
+            # For explicit numeric/identifier queries, prioritize core match + title-topic
+            # alignment so tangential pages can't win on generic role keywords. For open-ended
+            # role queries, keep proven role-differentiation weights intact.
+            if query_num_ids:
+                eff_w_rel = w.relevance * 0.95 if processed_query.expanded_terms else w.relevance
+                eff_w_role = w.role * 0.90 if processed_query.expanded_terms else w.role
+            else:
+                eff_w_rel = w.relevance * 0.85 if processed_query.expanded_terms else w.relevance
+                eff_w_role = w.role * 1.25 if processed_query.expanded_terms else w.role
+            eff_w_trust = w.trust * (1.25 if bm25_score >= 0.60 else 1.0 if has_query_match else 0.0)
+
+            # Title-topic alignment boost (only when no role is diluting an entity-only query,
+            # or when an explicit numeric identifier is present to separate primary vs tangential).
+            title_path_tokens = set(_tokenize(f"{candidate.title} {path_text}"))
+            title_cov = (
+                sum(1 for t in query_terms if t.lower() in title_path_tokens) / max(len(query_terms), 1)
+                if query_terms
+                else 0.0
+            )
+            title_topic_boost = 0.14 if (title_cov >= 0.50 and (query_num_ids or not processed_query.expanded_terms)) else 0.0
 
             final_score = (
                 eff_w_rel * bm25_score
                 + eff_w_role * role_score
-                + w.trust * trust.score
+                + eff_w_trust * trust.score
                 + w.freshness * freshness.freshness_score
                 + w.quality * quality_score
                 + w.phrase * phrase_score
                 + official_boost
+                + title_topic_boost
                 - w.spam_penalty * spam.spam_score
             )
+            if not has_query_match:
+                final_score = min(final_score, 0.05)
             final_score = round(final_score, 6)
 
             why = _build_explanation(
@@ -442,6 +476,7 @@ class BM25RankingEngine:
                     "quality": quality_score,
                     "phrase": phrase_score,
                     "official_domain": official_boost,
+                    "title_topic": title_topic_boost,
                     "spam": spam.spam_score,
                 },
             )
@@ -450,3 +485,29 @@ class BM25RankingEngine:
 
         ranked_items.sort(key=lambda pair: pair[0])
         return [item for _, item in ranked_items[:limit]]
+
+
+def format_ranking_diagnostics(
+    processed_query: ProcessedQuery,
+    ranked: list[RankedDocument],
+    *,
+    raw_count: int | None = None,
+    fallback_used: bool = False,
+) -> list[dict[str, object]]:
+    """Return compact, secret-free internal per-candidate ranking diagnostics."""
+    out: list[dict[str, object]] = []
+    for pos, item in enumerate(ranked, start=1):
+        out.append(
+            {
+                "rank": pos,
+                "url": item.url,
+                "score": item.score,
+                "date": item.date,
+                "breakdown": dict(item.breakdown),
+                "query": processed_query.normalized_query,
+                "role": processed_query.role,
+                "raw_count": raw_count,
+                "fallback_used": fallback_used,
+            }
+        )
+    return out

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import os
 
 from app.api.schemas import FindRequest, FindResponse, FindResult
 from app.core.query_processor import QueryProcessor, SmartQueryProcessor
-from app.core.ranking_engine import RankingEngine
+from app.core.ranking_engine import RankingEngine, format_ranking_diagnostics
 from app.core.search_engine import SearchEngine
 from app.core.security_filter import SecurityFilter, inspect_suspicious_url
 from app.core.source_comparator import ComparableSource, SourceComparator
@@ -110,6 +111,10 @@ class FindService:
             candidates=candidates,
             limit=self.max_results,
         )
+
+        if os.environ.get("FLAME_RANKING_DEBUG", "").strip().lower() in {"1", "true", "yes"}:
+            diag = format_ranking_diagnostics(processed, ranked, raw_count=len(candidates))
+            logger.debug("Ranking diagnostics: %s", diag)
 
         # P1: Deterministic cross-source comparison on top ranked candidates (zero extra HTTP fetches).
         # Apply a modest demotion to mirrored/copied secondary URLs so originals stay ahead of copies.

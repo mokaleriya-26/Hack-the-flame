@@ -47,11 +47,47 @@ _ROLE_EXPANSION_PROFILES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
     ),
     (
         ("engineer", "engineering", "developer", "backend", "software", "architect", "devops", "sre"),
-        ("limits", "memory", "cpu", "runtime", "latency", "throughput", "benchmark", "architecture", "specification", "quota", "timeout"),
+        ("specification", "documentation", "limits", "memory", "cpu", "runtime", "latency", "throughput", "benchmark", "architecture", "quota", "timeout"),
     ),
     (
         ("security", "infosec", "appsec", "compliance", "ciso", "risk", "audit", "privacy"),
-        ("isolation", "security", "vulnerability", "sandbox", "patch", "remediation", "tenant", "compliance", "cve", "sla"),
+        ("security", "advisory", "cve", "vulnerability", "isolation", "sandbox", "patch", "remediation", "tenant", "compliance", "bulletin"),
+    ),
+    (
+        ("sales", "account executive", "bd", "revenue", "commercial"),
+        ("pricing", "plans", "enterprise", "quote", "discount", "contract", "roi", "customer", "packaging", "comparison"),
+    ),
+    (
+        ("product", "product manager", "pm", "roadmap"),
+        ("features", "roadmap", "capability", "workflow", "integration", "onboarding", "metrics", "adoption", "specification"),
+    ),
+    (
+        ("marketing", "growth", "brand", "seo", "communications"),
+        ("positioning", "campaign", "audience", "messaging", "case study", "market", "channel", "adoption", "brand"),
+    ),
+    (
+        ("investor", "analyst", "vc", "equity", "portfolio", "shareholder"),
+        ("filing", "10-k", "10-q", "revenue", "earnings", "margin", "guidance", "disclosure", "audited", "annual report"),
+    ),
+    (
+        ("buyer", "purchasing", "vendor selection", "customer"),
+        ("pricing", "terms", "warranty", "support", "sla", "reliability", "review", "comparison", "cost", "license"),
+    ),
+    (
+        ("operations", "ops", "logistics", "supply chain", "fleet", "facility"),
+        ("operations", "workflow", "capacity", "sla", "uptime", "deployment", "logistics", "schedule", "maintenance", "reliability"),
+    ),
+    (
+        ("journalist", "reporter", "editor", "press", "media"),
+        ("official", "statement", "filing", "record", "report", "primary", "notice", "transcript", "date", "investigation"),
+    ),
+    (
+        ("hr", "human resources", "recruiter", "people", "talent"),
+        ("policy", "benefits", "compliance", "compensation", "handbook", "leave", "hiring", "employment", "regulation"),
+    ),
+    (
+        ("student", "learner", "beginner", "course"),
+        ("textbook", "course", "lecture", "tutorial", "overview", "explanation", "fundamentals", "example", "academic"),
     ),
     (
         ("disaster", "relief", "emergency", "humanitarian", "crisis", "response"),
@@ -74,7 +110,7 @@ _ROLE_EXPANSION_PROFILES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
         ("clinical", "guideline", "evidence", "trial", "dosage", "safety", "efficacy"),
     ),
     (
-        ("research", "academic", "scientist", "analyst"),
+        ("research", "academic", "scientist"),
         ("study", "methodology", "benchmark", "data", "measured", "paper", "findings"),
     ),
 ]
