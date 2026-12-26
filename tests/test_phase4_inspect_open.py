@@ -269,20 +269,22 @@ def test_inspect_flags_injection_login_js_shell_empty_and_ssrf(tmp_path: Path) -
         assert empty_data.outline == []
         assert empty_data.warnings
 
-        # 5. Oversized single slice safely truncated to fit 256 KiB cap
+        # 5. Oversized source content is hard-chunked cleanly and fits well under the 256 KiB cap
         huge_inspect = client.post(
             "/inspect",
             json={"contract": "agent-search/1", "url": "https://site.example.org/huge", "query": "detail"},
         )
         assert huge_inspect.status_code == 200
-        huge_sid = InspectResponse.model_validate(huge_inspect.json()).outline[0].slice_id
+        huge_outline = InspectResponse.model_validate(huge_inspect.json()).outline
+        assert len(huge_outline) >= 2
+        huge_sid = huge_outline[0].slice_id
         huge_open = client.post(
             "/open",
             json={"contract": "agent-search/1", "url": "https://site.example.org/huge", "slice_id": huge_sid},
         )
         assert huge_open.status_code == 200
         assert json_byte_size(huge_open.json()) <= ENDPOINT_BYTE_LIMITS["/open"]
-        assert any(w["code"] == "partial" for w in huge_open.json()["warnings"])
+        assert len(huge_open.json()["content"]) <= 4000
 
         # 6. SSRF / private IP / metadata / bad scheme blocked
         for bad_url in ("http://127.0.0.1/admin", "http://169.254.169.254/latest/meta-data/", "http://10.0.0.1/"):

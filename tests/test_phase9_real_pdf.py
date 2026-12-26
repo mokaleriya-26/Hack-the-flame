@@ -165,13 +165,13 @@ def test_real_pdf_malformed_empty_scanned_encrypted_and_large() -> None:
     assert slices == []
     assert any(w.code == "login_required" for w in warns)
 
-    # Large PDF (>100 pages -> caps cleanly at 100 and emits partial warning)
+    # Large PDF (>250 pages -> caps cleanly at 250 and emits partial warning)
     doc = pymupdf.open()
-    for i in range(105):
+    for i in range(260):
         pg = doc.new_page()
         pg.insert_text((72, 72), f"Entry line {i + 1}")
     large_bytes = doc.tobytes()
     doc.close()
     slices, warns, _ = ext.extract_all(_make_pdf_page(large_bytes))
-    assert len(slices) == 100
-    assert any("105 pages" in w.detail for w in warns)
+    assert len(slices) == 250
+    assert any("260 pages" in w.detail for w in warns)

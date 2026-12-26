@@ -65,6 +65,15 @@ class SQLitePageCache:
                             )
                             """
                         )
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS page_warnings (
+                                canonical_url TEXT PRIMARY KEY,
+                                warnings_json TEXT NOT NULL,
+                                expires_at REAL NOT NULL
+                            )
+                            """
+                        )
                         conn.commit()
                         self._initialized = True
             return conn
@@ -124,6 +133,52 @@ class SQLitePageCache:
         except Exception as exc:
             logger.warning("Page cache write failed: %s", type(exc).__name__)
 
+    def set_page_warnings(self, url: str, warnings: list[dict[str, Any]]) -> None:
+        if not self.enabled:
+            return
+        key = normalize_url(url)
+        try:
+            expires_at = time.time() + self.ttl_seconds
+            encoded = json.dumps(warnings, ensure_ascii=False, separators=(",", ":"))
+            with closing(self._connect()) as conn, conn:
+                conn.execute(
+                    """
+                    INSERT INTO page_warnings (canonical_url, warnings_json, expires_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(canonical_url) DO UPDATE SET
+                        warnings_json = excluded.warnings_json,
+                        expires_at = excluded.expires_at
+                    """,
+                    (key, encoded, expires_at),
+                )
+                conn.commit()
+        except Exception as exc:
+            logger.warning("Page warnings write failed: %s", type(exc).__name__)
+
+    def get_page_warnings(self, url: str) -> list[dict[str, Any]]:
+        if not self.enabled:
+            return []
+        key = normalize_url(url)
+        try:
+            now = time.time()
+            with closing(self._connect()) as conn, conn:
+                row = conn.execute(
+                    "SELECT warnings_json, expires_at FROM page_warnings WHERE canonical_url = ?",
+                    (key,),
+                ).fetchone()
+                if row is None:
+                    return []
+                warnings_json, expires_at = row
+                if float(expires_at) <= now:
+                    conn.execute("DELETE FROM page_warnings WHERE canonical_url = ?", (key,))
+                    conn.commit()
+                    return []
+                data = json.loads(warnings_json)
+                return data if isinstance(data, list) else []
+        except Exception as exc:
+            logger.warning("Page warnings read failed: %s", type(exc).__name__)
+            return []
+
     def get_slice(self, url: str, slice_id: str) -> dict[str, Any] | None:
         if not self.enabled:
             return None
@@ -146,7 +201,29 @@ class SQLitePageCache:
                     conn.commit()
                     return None
                 data = json.loads(payload_json)
-                return data if isinstance(data, dict) else None
+                if not isinstance(data, dict):
+                    return None
+                # Merge deduplicated page-level warnings (also stays compatible with legacy rows).
+                page_w_row = conn.execute(
+                    "SELECT warnings_json, expires_at FROM page_warnings WHERE canonical_url = ?",
+                    (key,),
+                ).fetchone()
+                if page_w_row is not None and float(page_w_row[1]) > now:
+                    pw_list = json.loads(page_w_row[0])
+                    if isinstance(pw_list, list) and pw_list:
+                        existing = list(data.get("warnings") or [])
+                        merged = pw_list + existing
+                        seen: set[tuple[str, str]] = set()
+                        deduped: list[dict[str, Any]] = []
+                        for item in merged:
+                            if not isinstance(item, dict):
+                                continue
+                            wk = (str(item.get("code", "")), str(item.get("detail", ""))[:300])
+                            if wk not in seen:
+                                seen.add(wk)
+                                deduped.append(item)
+                        data["warnings"] = deduped
+                return data
         except Exception as exc:
             logger.warning("Slice cache read failed: %s", type(exc).__name__)
             return None

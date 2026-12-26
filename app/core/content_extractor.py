@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -19,11 +20,17 @@ from app.api.schemas import (
     SourceMetadata,
     WarningItem,
 )
+from app.core.evidence_verifier import (
+    _LEGAL_HOLDING_RE,
+    _NEGATIVE_HOLDING_RE,
+    _PARTY_ARGUMENT_RE,
+)
 from app.core.freshness_checker import extract_iso_date
 from app.core.ranking_engine import BM25Scorer
 from app.core.security_filter import (
     detect_injection_labels,
     inspect_suspicious_links_in_html,
+    is_deceptive_hidden_style,
     is_hidden_html_style,
 )
 from app.core.webpage_fetcher import FetchedPage
@@ -35,8 +42,11 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._§$-]*")
 _WS_RE = re.compile(r"\s+")
 _MAX_SLICE_ID_LEN = 200
 _MAX_SECTION_CHARS = 2400
-_MAX_TABLE_ROWS_PER_SLICE = 40
+_HARD_MAX_SLICE_CHARS = 4000
+_MAX_TABLE_ROWS_PER_SLICE = 30
 _MAX_TABLE_CHARS_PER_SLICE = 4000
+_DEFAULT_COMPACT_OUTLINE_K = 24
+_SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?。！？])\s+")
 
 _STOPWORDS = frozenset(
     {
@@ -95,11 +105,35 @@ _QUERY_QUANT_RE = re.compile(
     re.IGNORECASE,
 )
 _LEGAL_HOLDING_HEADING_RE = re.compile(
-    r"\b(?:holding|discussion|analysis|opinion|disposition|judgment|conclusion|ruling|syllabus)\b",
+    r"\b(?:holding|disposition|judgment|ruling|majority\s+opinion|opinion\s+of\s+the\s+court|decision|conclusion)\b",
     re.IGNORECASE,
 )
+_LEGAL_REASONING_HEADING_RE = re.compile(r"\b(?:discussion|analysis|reasoning|opinion|application)\b", re.IGNORECASE)
+_LEGAL_HEADNOTE_HEADING_RE = re.compile(
+    r"\b(?:headnotes?|editorial\s+summar(?:y|ies)|case\s+summary|syllabus|digest|notes\s+of\s+decisions|keycite|abstract)\b",
+    re.IGNORECASE,
+)
+_LEGAL_FACTS_HEADING_RE = re.compile(
+    r"\b(?:facts|background|procedural\s+history|statement\s+of\s+facts|prior\s+proceedings|factual\s+background)\b",
+    re.IGNORECASE,
+)
+_LEGAL_DISSENT_CONCUR_HEADING_RE = re.compile(r"\b(?:dissent(?:ing)?|concur(?:ring|rence)?)\b", re.IGNORECASE)
+_LEGAL_ARGUMENT_HEADING_RE = re.compile(
+    r"\b(?:party\s+arguments?|arguments?\s+of\s+counsel|contentions?|appellant'?s?\s+argument|petitioner'?s?\s+argument|respondent'?s?\s+argument)\b",
+    re.IGNORECASE,
+)
+_LEGAL_CASE_NAME_RE = re.compile(r"\b([A-Z][A-Za-z'’-]+(?:\s+[A-Z][A-Za-z'’-]+){0,2}\s+v\.\s+[A-Z][A-Za-z'’-]+(?:\s+[A-Z][A-Za-z'’-]+){0,2})\b")
+_STRICT_LEGAL_CITATION_RE = re.compile(
+    r"(?:\b\d+\s+F\.\s*(?:2d|3d|4th|Supp\.\s*(?:2d|3d)?)\s+\d+\b|\b\d+\s+U\.S\.\s+\d+\b|\b\d+\s+S\.\s*Ct\.\s+\d+\b|\b\d+\s+L\.\s*Ed\.\s*(?:2d)?\s+\d+\b)",
+    re.IGNORECASE,
+)
+_NUMERIC_CELL_RE = re.compile(r"^\s*[\(\-+$€£¥]?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|usd|eur|gbp|k|m|b|bn|mm)?\s*[\)]?\s*$", re.IGNORECASE)
+_DEFAULT_PDF_MAX_PAGES = 250
+_DEFAULT_PDF_MAX_CHARS = 600_000
+_DEFAULT_PDF_MAX_SECONDS = 10.0
+_DEFAULT_PDF_MAX_SLICES = 400
 _QUERY_LEGAL_RE = re.compile(
-    r"\b(v\.|case|court|holding|claim|amendment|statute|opinion|ruling|decision|citation|law|section|sentence|back|support)\b",
+    r"(?:\bv\.\s+|\b(?:case|court|holding|claim|amendment|statute|opinion|ruling|decision|citation|law|section|sentence|back|support|constitutional)\b)",
     re.IGNORECASE,
 )
 _QUERY_RECALL_RE = re.compile(
@@ -167,102 +201,159 @@ def _make_deterministic_slice_id(
         idx += 1
 
 
-def _row_cells_for_table(tr: Tag, table: Tag) -> list[str]:
-    """Return cell text strictly belonging to `table` (ignoring nested tables)."""
-    cells: list[Tag] = []
-    for child in tr.find_all(["th", "td"]):
-        if child.find_parent("table") is table:
-            cells.append(child)
-    if not cells:
-        return []
-    return [_WS_RE.sub(" ", c.get_text(" ", strip=True)).replace("|", "\\|") for c in cells]
+def _expand_tr_list_to_grid(tr_tags: list[Tag], table: Tag) -> list[list[str]]:
+    """Expand HTML `<tr>` rows into a 2D grid resolving `rowspan` and `colspan` safely."""
+    grid: list[list[str]] = []
+    # Pending rowspan entries: col_idx -> (text, remaining_rows)
+    rowspans: dict[int, tuple[str, int]] = {}
+    max_cols = 0
+
+    for tr in tr_tags:
+        cells = [
+            child
+            for child in tr.find_all(["th", "td"])
+            if child.find_parent("table") is table
+        ]
+        if not cells and not rowspans:
+            continue
+
+        row: list[str] = []
+        col_idx = 0
+
+        def _consume_rowspans() -> None:
+            nonlocal col_idx
+            while col_idx in rowspans:
+                text, rem = rowspans[col_idx]
+                row.append(text)
+                if rem <= 1:
+                    del rowspans[col_idx]
+                else:
+                    rowspans[col_idx] = (text, rem - 1)
+                col_idx += 1
+
+        for cell in cells:
+            _consume_rowspans()
+            text = _WS_RE.sub(" ", cell.get_text(" ", strip=True)).replace("|", "\\|")
+            try:
+                colspan = max(1, min(int(cell.get("colspan", 1) or 1), 64))
+            except (TypeError, ValueError):
+                colspan = 1
+            try:
+                rowspan = max(1, min(int(cell.get("rowspan", 1) or 1), 200))
+            except (TypeError, ValueError):
+                rowspan = 1
+
+            for _ in range(colspan):
+                row.append(text)
+                if rowspan > 1:
+                    rowspans[col_idx] = (text, rowspan - 1)
+                col_idx += 1
+
+        # Drain trailing active rowspans past the last explicit cell.
+        while col_idx in rowspans or (rowspans and col_idx <= max(rowspans.keys())):
+            if col_idx in rowspans:
+                _consume_rowspans()
+            else:
+                row.append("")
+                col_idx += 1
+
+        if any(cell for cell in row):
+            grid.append(row)
+            max_cols = max(max_cols, len(row))
+
+    return [r + [""] * (max_cols - len(r)) for r in grid]
 
 
 def _extract_table_chunks(table: Tag) -> tuple[str, list[tuple[str, str]]]:
-    """Convert an HTML `<table>` into Markdown chunk(s), preserving headers in every chunk."""
+    """Convert an HTML `<table>` into compact Markdown chunk(s) with repeated headers.
+
+    Resolves `rowspan`/`colspan`, preserves numbers/units/dates/negatives, never splits
+    an ordinary row across chunks, and bounds even wide/huge tables cleanly.
+    """
     caption_el = table.find("caption", recursive=False) or table.find("caption")
     caption = _WS_RE.sub(" ", caption_el.get_text(" ", strip=True)) if caption_el else ""
 
-    thead_rows: list[list[str]] = []
-    body_rows: list[list[str]] = []
+    thead_trs: list[Tag] = []
+    body_trs: list[Tag] = []
 
     thead = table.find("thead", recursive=False)
     if thead is not None:
         for tr in thead.find_all("tr"):
-            if tr.find_parent("table") is not table:
-                continue
-            row = _row_cells_for_table(tr, table)
-            if any(cell for cell in row):
-                thead_rows.append(row)
+            if tr.find_parent("table") is table:
+                thead_trs.append(tr)
 
     for section in table.find_all(["tbody", "tfoot"], recursive=False):
         for tr in section.find_all("tr"):
-            if tr.find_parent("table") is not table:
-                continue
-            row = _row_cells_for_table(tr, table)
-            if any(cell for cell in row):
-                body_rows.append(row)
+            if tr.find_parent("table") is table:
+                body_trs.append(tr)
 
-    if not thead_rows and not body_rows:
+    if not thead_trs and not body_trs:
         for tr in table.find_all("tr"):
-            if tr.find_parent("table") is not table:
-                continue
-            row = _row_cells_for_table(tr, table)
-            if any(cell for cell in row):
-                body_rows.append(row)
+            if tr.find_parent("table") is table:
+                body_trs.append(tr)
 
-    all_rows = thead_rows + body_rows
-    if not all_rows:
+    all_trs = thead_trs + body_trs
+    if not all_trs:
         return caption, []
 
-    if thead_rows:
-        header = thead_rows[0]
-        data_rows = thead_rows[1:] + body_rows
-    else:
-        header = body_rows[0]
-        data_rows = body_rows[1:]
+    grid = _expand_tr_list_to_grid(all_trs, table)
+    if not grid:
+        return caption, []
 
-    col_count = max(len(r) for r in all_rows)
-    header_padded = header + [""] * (col_count - len(header))
-    header_line = "| " + " | ".join(header_padded) + " |"
+    header_row_count = len(_expand_tr_list_to_grid(thead_trs, table)) if thead_trs else 1
+    header_row_count = min(header_row_count, len(grid))
+    col_count = max(len(r) for r in grid)
+
+    header_rows = grid[:header_row_count]
+    data_rows = grid[header_row_count:]
+
+    header_md_lines = ["| " + " | ".join(r) + " |" for r in header_rows]
     sep_line = "| " + " | ".join(["---"] * col_count) + " |"
+    header_block_lines = header_md_lines[:1] + [sep_line] + header_md_lines[1:]
+    header_prefix = (caption + "\n" if caption else "") + "\n".join(header_block_lines)
 
-    formatted_data: list[str] = []
-    for r in data_rows:
-        padded = r + [""] * (col_count - len(r))
-        formatted_data.append("| " + " | ".join(padded) + " |")
-
+    formatted_data = ["| " + " | ".join(r) + " |" for r in data_rows]
     if not formatted_data:
-        md = f"{caption}\n{header_line}\n{sep_line}" if caption else f"{header_line}\n{sep_line}"
-        return caption, [("", md)]
+        return caption, [("", header_prefix)]
 
     chunks: list[tuple[str, str]] = []
     current_lines: list[str] = []
-    current_chars = len(header_line) + len(sep_line) + 2
+    base_len = len(header_prefix) + 1
+    current_chars = base_len
     start_row = 1
 
     for idx, row_line in enumerate(formatted_data, start=1):
         would_exceed = (
             current_lines
-            and (len(current_lines) >= _MAX_TABLE_ROWS_PER_SLICE or current_chars + len(row_line) > _MAX_TABLE_CHARS_PER_SLICE)
+            and (
+                len(current_lines) >= _MAX_TABLE_ROWS_PER_SLICE
+                or current_chars + len(row_line) + 1 > _MAX_TABLE_CHARS_PER_SLICE
+            )
         )
         if would_exceed:
             suffix = f"(Rows {start_row}-{idx - 1})"
-            body = "\n".join([header_line, sep_line] + current_lines)
-            if caption:
-                body = f"{caption}\n{body}"
+            body = header_prefix + "\n" + "\n".join(current_lines)
             chunks.append((suffix, body))
             current_lines = []
-            current_chars = len(header_line) + len(sep_line) + 2
+            current_chars = base_len
             start_row = idx
+
+        # Only split a single row when that single row alone exceeds the hard char budget.
+        if not current_lines and base_len + len(row_line) + 1 > _MAX_TABLE_CHARS_PER_SLICE:
+            avail = max(400, _MAX_TABLE_CHARS_PER_SLICE - base_len - 1)
+            row_parts = _split_oversized_text(row_line, max_chars=avail, hard_max=avail)
+            for p_idx, part in enumerate(row_parts, start=1):
+                suffix = f"(Row {idx} Part {p_idx})"
+                chunks.append((suffix, header_prefix + "\n" + part))
+            start_row = idx + 1
+            continue
+
         current_lines.append(row_line)
         current_chars += len(row_line) + 1
 
     if current_lines:
         suffix = f"(Rows {start_row}-{len(formatted_data)})" if chunks else ""
-        body = "\n".join([header_line, sep_line] + current_lines)
-        if caption:
-            body = f"{caption}\n{body}"
+        body = header_prefix + "\n" + "\n".join(current_lines)
         chunks.append((suffix, body))
 
     return caption, chunks
@@ -388,7 +479,14 @@ def _extract_meta_date(soup: BeautifulSoup, last_modified: str | None) -> str | 
 
 
 def _strip_hidden_and_boilerplate(soup: BeautifulSoup) -> tuple[bool, list[str]]:
-    """Strip unsafe/hidden nodes and boilerplate while reporting prompt-injection findings."""
+    """Strip unsafe/hidden nodes and boilerplate while reporting genuine prompt injections.
+
+    Separates removal from warning classification: benign hidden UI (collapsed menus,
+    decorative icons) is removed silently without emitting `injection` warnings, while
+    safe collapsed tabs/accordions (`role="tabpanel"`, `<details>`) without injection
+    text are preserved. All genuine hidden/comment/deceptive prompt injections are
+    stripped AND flagged.
+    """
     injection_found = False
     injection_notes: list[str] = []
 
@@ -406,18 +504,43 @@ def _strip_hidden_and_boilerplate(soup: BeautifulSoup) -> tuple[bool, list[str]]
         if not isinstance(tag, Tag) or tag.attrs is None:
             continue
         style = str(tag.get("style", ""))
+        deceptive = is_deceptive_hidden_style(style)
         is_hidden = (
             tag.has_attr("hidden")
             or str(tag.get("aria-hidden", "")).lower() == "true"
             or is_hidden_html_style(style)
         )
-        if is_hidden:
-            hidden_text = tag.get_text(" ", strip=True)
-            hits = detect_injection_labels(hidden_text)
-            if hits or (hidden_text and len(hidden_text) >= 12 and is_hidden_html_style(style)):
-                injection_found = True
-                injection_notes.extend(hits or ["hidden_html_text"])
+        if not is_hidden:
+            continue
+
+        hidden_text = tag.get_text(" ", strip=True)
+        hits = detect_injection_labels(hidden_text)
+        if hits:
+            injection_found = True
+            injection_notes.extend(hits)
             tag.decompose()
+            continue
+
+        # Deceptive CSS hiding (white-on-white, zero font/opacity, off-screen) is always stripped.
+        if deceptive:
+            if hidden_text and len(hidden_text) >= 12:
+                # Flag deceptive hidden text only if it's non-trivial stealth text outside nav/button chrome.
+                in_ui_chrome = tag.find_parent(["nav", "header", "footer", "button"]) is not None
+                if not in_ui_chrome and str(tag.get("aria-hidden", "")).lower() != "true":
+                    injection_found = True
+                    injection_notes.append("stealth_hidden_text")
+            tag.decompose()
+            continue
+
+        # Preserve benign collapsed tabs/accordions (`role="tabpanel"` or inside `<details>`)
+        # when free of injection directives so useful pricing/footnote rows aren't lost.
+        role_attr = str(tag.get("role", "")).strip().lower()
+        is_benign_tab_or_accordion = role_attr == "tabpanel" or tag.find_parent("details") is not None
+        if is_benign_tab_or_accordion:
+            continue
+
+        # Benign hidden UI (menus, aria-hidden decorative icons, toggles) is omitted silently.
+        tag.decompose()
 
     body_text_len = len(soup.get_text(" ", strip=True))
     if body_text_len > 300:
@@ -436,11 +559,17 @@ def _tag_descriptor(el: Tag) -> str:
     return f"{el.get('id', '')} {cls} {el.get('aria-label', '')} {el.get('data-type', '')}".strip()
 
 
+_NON_USER_REVIEW_RE = re.compile(
+    r"(?:financial|annual|business|executive|operational|strategic|peer|literature|systematic|code|design|security|architecture|quarterly|monthly|yearly|editorial|book|film|album)[-_ ]+review",
+    re.IGNORECASE,
+)
+
+
 def _classify_container_provenance(el: Tag) -> str | None:
     desc = _tag_descriptor(el)
     if not desc:
         return None
-    if _REVIEW_CLASS_RE.search(desc):
+    if _REVIEW_CLASS_RE.search(desc) and not _NON_USER_REVIEW_RE.search(desc):
         return "review"
     if _REPLY_CLASS_RE.search(desc) or el.has_attr("data-post-id") or el.has_attr("data-reply-id"):
         return "reply"
@@ -502,19 +631,98 @@ def _extract_author_and_date(el: Tag) -> tuple[str | None, str | None]:
     return (author or None), date_val
 
 
-def _split_lines_preserving_paragraphs(lines: list[str], max_chars: int = _MAX_SECTION_CHARS) -> list[str]:
-    """Split a long list of paragraph/line strings cleanly at boundaries (never mid-sentence)."""
+def _split_oversized_text(
+    text: str,
+    *,
+    max_chars: int = _MAX_SECTION_CHARS,
+    hard_max: int = _HARD_MAX_SLICE_CHARS,
+) -> list[str]:
+    """Split a single long block/line at sentence -> word -> codepoint boundaries.
+
+    Never discards characters and strictly enforces `len(chunk) <= min(max_chars, hard_max)`.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+    limit = max(1, min(max_chars, hard_max))
+    if len(cleaned) <= limit:
+        return [cleaned]
+
+    pieces: list[str] = []
+    sentences = [s.strip() for s in _SENTENCE_BOUNDARY_RE.split(cleaned) if s.strip()]
+
+    def _split_long_sentence(sent: str) -> list[str]:
+        if len(sent) <= limit:
+            return [sent]
+        words = sent.split()
+        if len(words) <= 1:
+            return [sent[i : i + limit] for i in range(0, len(sent), limit)]
+        out: list[str] = []
+        buf = ""
+        for word in words:
+            if len(word) > limit:
+                if buf:
+                    out.append(buf)
+                    buf = ""
+                out.extend(word[i : i + limit] for i in range(0, len(word), limit))
+                continue
+            cand = word if not buf else f"{buf} {word}"
+            if len(cand) > limit:
+                out.append(buf)
+                buf = word
+            else:
+                buf = cand
+        if buf:
+            out.append(buf)
+        return out
+
+    cur = ""
+    for sent in sentences:
+        if len(sent) > limit:
+            if cur:
+                pieces.append(cur)
+                cur = ""
+            pieces.extend(_split_long_sentence(sent))
+            continue
+        cand = sent if not cur else f"{cur} {sent}"
+        if len(cand) > limit:
+            pieces.append(cur)
+            cur = sent
+        else:
+            cur = cand
+    if cur:
+        pieces.append(cur)
+
+    return [p for p in pieces if p]
+
+
+def _split_lines_preserving_paragraphs(
+    lines: list[str],
+    max_chars: int = _MAX_SECTION_CHARS,
+    hard_max: int = _HARD_MAX_SLICE_CHARS,
+) -> list[str]:
+    """Split lines into compact chunks <= `min(max_chars, hard_max)` without losing text."""
     if not lines:
         return []
-    full = "\n".join(lines).strip()
-    if len(full) <= max_chars or len(lines) <= 1:
-        return [full] if full else []
+    limit = max(1, min(max_chars, hard_max))
+    expanded: list[str] = []
+    for line in lines:
+        stripped = (line or "").strip()
+        if not stripped:
+            continue
+        if len(stripped) > limit:
+            expanded.extend(_split_oversized_text(stripped, max_chars=limit, hard_max=hard_max))
+        else:
+            expanded.append(stripped)
+
+    if not expanded:
+        return []
 
     chunks: list[str] = []
     cur: list[str] = []
     cur_len = 0
-    for line in lines:
-        if cur and cur_len + len(line) + 1 > max_chars:
+    for line in expanded:
+        if cur and cur_len + len(line) + 1 > limit:
             chunks.append("\n".join(cur).strip())
             cur = []
             cur_len = 0
@@ -598,8 +806,227 @@ def _phrase_overlap_bonus(query: str, title: str, content: str) -> float:
     return bonus
 
 
+def _detect_borderless_pdf_tables(
+    pdf_page,
+    existing_bboxes: list[tuple[float, float, float, float]],
+    raw_text_blocks: list[tuple],
+) -> list[tuple[str, list[list[str]], tuple[float, float, float, float]]]:
+    """Conservatively detect whitespace-aligned borderless PDF tables from word coordinates.
+
+    Rejects two-column narrative prose by requiring >= 3 aligned rows, consistent
+    horizontal column anchors, and either numeric/financial cells in >= 50% of data
+    rows or >= 3 compact aligned columns. Never fabricates missing cells.
+    """
+    if not hasattr(pdf_page, "get_text"):
+        return []
+    try:
+        words = pdf_page.get_text("words") or []
+    except Exception:
+        return []
+    if len(words) < 6:
+        return []
+
+    def _overlaps_existing(bbox: tuple[float, float, float, float]) -> bool:
+        x0, y0, x1, y1 = bbox
+        for ex0, ey0, ex1, ey1 in existing_bboxes:
+            if not (x1 < ex0 or x0 > ex1 or y1 < ey0 or y0 > ey1):
+                return True
+        return False
+
+    # Group words into visual rows by baseline tolerance (<= 4 pt).
+    words_sorted = sorted(words, key=lambda w: (round(float(w[1]), 1), float(w[0])))
+    rows_words: list[tuple[float, list[tuple]]] = []
+    for w in words_sorted:
+        if len(w) < 5 or not str(w[4]).strip():
+            continue
+        wx0, wy0, wx1, wy1 = float(w[0]), float(w[1]), float(w[2]), float(w[3])
+        if _overlaps_existing((wx0, wy0, wx1, wy1)):
+            continue
+        if rows_words and abs(wy0 - rows_words[-1][0]) <= 4.0:
+            rows_words[-1][1].append(w)
+        else:
+            rows_words.append((wy0, [w]))
+
+    # Convert each row into horizontally separated cell spans (gap >= 10 pt splits columns).
+    parsed_rows: list[tuple[float, float, list[tuple[float, float, str]]]] = []
+    for _, rwords in rows_words:
+        rwords_sorted = sorted(rwords, key=lambda w: float(w[0]))
+        cells: list[tuple[float, float, str]] = []
+        cx0, cy0, cx1, cy1 = float(rwords_sorted[0][0]), float(rwords_sorted[0][1]), float(rwords_sorted[0][2]), float(rwords_sorted[0][3])
+        parts = [str(rwords_sorted[0][4]).strip()]
+        row_y0, row_y1 = cy0, cy1
+        for w in rwords_sorted[1:]:
+            wx0, wy0, wx1, wy1 = float(w[0]), float(w[1]), float(w[2]), float(w[3])
+            wtxt = str(w[4]).strip()
+            row_y0 = min(row_y0, wy0)
+            row_y1 = max(row_y1, wy1)
+            gap = wx0 - cx1
+            if gap >= 10.0:
+                cells.append((cx0, cx1, " ".join(parts)))
+                cx0, cx1, parts = wx0, wx1, [wtxt]
+            else:
+                cx1 = max(cx1, wx1)
+                parts.append(wtxt)
+        cells.append((cx0, cx1, " ".join(parts)))
+        if 2 <= len(cells) <= 12:
+            parsed_rows.append((row_y0, row_y1, cells))
+
+    if len(parsed_rows) < 3:
+        return []
+
+    # Find contiguous runs of rows separated by modest vertical spacing (<= 28 pt).
+    runs: list[list[tuple[float, float, list[tuple[float, float, str]]]]] = []
+    cur_run = [parsed_rows[0]]
+    for item in parsed_rows[1:]:
+        prev_y1 = cur_run[-1][1]
+        if item[0] - prev_y1 <= 28.0:
+            cur_run.append(item)
+        else:
+            if len(cur_run) >= 3:
+                runs.append(cur_run)
+            cur_run = [item]
+    if len(cur_run) >= 3:
+        runs.append(cur_run)
+
+    results: list[tuple[str, list[list[str]], tuple[float, float, float, float]]] = []
+    for run in runs:
+        # Cluster distinct column x0/right-edge anchors across the run (<= 24 pt tolerance).
+        anchors: list[float] = []
+        all_cell_lens: list[int] = []
+        for _, _, cells in run:
+            for cx0, _, text in cells:
+                all_cell_lens.append(len(text))
+                matched = False
+                for i, ax in enumerate(anchors):
+                    if abs(cx0 - ax) <= 24.0:
+                        anchors[i] = (ax + cx0) / 2.0
+                        matched = True
+                        break
+                if not matched:
+                    anchors.append(cx0)
+        anchors.sort()
+        # Reject runs with too many fragmented pseudo-columns or prose-length cells.
+        if not (2 <= len(anchors) <= 12):
+            continue
+        avg_cell_len = sum(all_cell_lens) / max(len(all_cell_lens), 1)
+        if avg_cell_len > 36.0:
+            continue
+
+        # Map each row's cells onto aligned column slots (preserving empty cells as "").
+        table_rows: list[list[str]] = []
+        numeric_data_rows = 0
+        for _, _, cells in run:
+            slot_row = [""] * len(anchors)
+            for cx0, _, text in cells:
+                best_col = min(range(len(anchors)), key=lambda i: abs(cx0 - anchors[i]))
+                clean_txt = _WS_RE.sub(" ", text).strip().replace("|", "\\|")
+                slot_row[best_col] = f"{slot_row[best_col]} {clean_txt}".strip() if slot_row[best_col] else clean_txt
+            if any(slot_row):
+                table_rows.append(slot_row)
+
+        if len(table_rows) < 3:
+            continue
+
+        # Gate strictly on tabular signal: numeric/currency/% cells in >= 50% of body rows
+        # OR >= 3 compact aligned columns (rejects 2-column narrative prose!).
+        body = table_rows[1:]
+        for r in body:
+            if any(_NUMERIC_CELL_RE.match(cell.replace("\\|", "|")) for cell in r if cell):
+                numeric_data_rows += 1
+        has_numeric_signal = (numeric_data_rows / max(len(body), 1)) >= 0.50
+        has_compact_multicol = len(anchors) >= 3 and avg_cell_len <= 24.0
+        if not (has_numeric_signal or has_compact_multicol):
+            continue
+
+        # Trim trailing completely-empty columns.
+        used_cols = [i for i in range(len(anchors)) if any(r[i] for r in table_rows)]
+        if len(used_cols) < 2:
+            continue
+        table_rows = [[r[i] for i in used_cols] for r in table_rows]
+
+        # Compute bounding box & bind nearest short caption above.
+        tb_y0 = min(item[0] for item in run)
+        tb_y1 = max(item[1] for item in run)
+        tb_x0 = min(c[0] for item in run for c in item[2])
+        tb_x1 = max(c[1] for item in run for c in item[2])
+        caption = ""
+        if raw_text_blocks:
+            above = [
+                b for b in raw_text_blocks
+                if float(b[3]) <= tb_y0 + 4 and (tb_y0 - float(b[3])) <= 65
+            ]
+            if above:
+                nearest = max(above, key=lambda b: float(b[3]))
+                cand = _WS_RE.sub(" ", str(nearest[4])).strip()
+                # Avoid picking a line inside the table itself as caption.
+                if 3 <= len(cand) <= 120 and not any(cand in " ".join(r) for r in table_rows[:1]):
+                    caption = cand
+        results.append((caption, table_rows, (tb_x0, tb_y0, tb_x1, tb_y1)))
+
+    return results
+
+
+def _format_pdf_table_chunks(
+    caption: str,
+    rows: list[list[str]],
+    *,
+    max_rows: int = _MAX_TABLE_ROWS_PER_SLICE,
+    max_chars: int = _MAX_TABLE_CHARS_PER_SLICE,
+) -> list[tuple[str, str]]:
+    """Chunk a PDF table by complete rows with repeated caption + header and <=4,000 chars."""
+    col_count = max(len(r) for r in rows)
+    norm_rows = [r + [""] * (col_count - len(r)) for r in rows]
+    header = norm_rows[0]
+    header_line = "| " + " | ".join(header) + " |"
+    sep_line = "| " + " | ".join("---" for _ in header) + " |"
+    header_prefix = (caption + "\n" if caption else "") + header_line + "\n" + sep_line
+
+    data_lines = ["| " + " | ".join(r) + " |" for r in norm_rows[1:]]
+    if not data_lines:
+        return [("", header_prefix)]
+
+    chunks: list[tuple[str, str]] = []
+    cur: list[str] = []
+    base_len = len(header_prefix) + 1
+    cur_len = base_len
+    start_row = 1
+
+    for idx, line in enumerate(data_lines, start=1):
+        if cur and (len(cur) >= max_rows or cur_len + len(line) + 1 > max_chars):
+            chunks.append((f"(Rows {start_row}-{idx - 1})", header_prefix + "\n" + "\n".join(cur)))
+            cur = []
+            cur_len = base_len
+            start_row = idx
+        if not cur and base_len + len(line) + 1 > max_chars:
+            avail = max(400, max_chars - base_len - 1)
+            for p_idx, part in enumerate(_split_oversized_text(line, max_chars=avail, hard_max=avail), start=1):
+                chunks.append((f"(Row {idx} Part {p_idx})", header_prefix + "\n" + part))
+            start_row = idx + 1
+            continue
+        cur.append(line)
+        cur_len += len(line) + 1
+
+    if cur:
+        suffix = f"(Rows {start_row}-{len(data_lines)})" if chunks else ""
+        chunks.append((suffix, header_prefix + "\n" + "\n".join(cur)))
+    return chunks
+
+
 class StructuredContentExtractor:
     """Extracts compact, deterministic, addressable slices from HTML, PDF, and text."""
+
+    def __init__(
+        self,
+        *,
+        pdf_max_pages: int = _DEFAULT_PDF_MAX_PAGES,
+        pdf_max_chars: int = _DEFAULT_PDF_MAX_CHARS,
+        pdf_max_seconds: float = _DEFAULT_PDF_MAX_SECONDS,
+        pdf_max_slices: int = _DEFAULT_PDF_MAX_SLICES,
+    ) -> None:
+        self.pdf_max_pages = max(1, pdf_max_pages)
+        self.pdf_max_chars = max(4_000, pdf_max_chars)
+        self.pdf_max_seconds = max(0.5, pdf_max_seconds)
+        self.pdf_max_slices = max(10, pdf_max_slices)
 
     def extract_all(self, page: FetchedPage) -> tuple[list[ExtractedSlice], list[WarningItem], SourceMetadata]:
         """Parse a fetched page (and optional paginated pages) into slices, warnings, and metadata."""
@@ -691,7 +1118,11 @@ class StructuredContentExtractor:
         canonical_url = normalize_url(page.final_url)
         title: str | None = None
         doc_date: str | None = extract_iso_date(page.last_modified)
-        max_pages = 100
+        max_pages = self.pdf_max_pages
+        started_at = time.monotonic()
+        total_chars = 0
+        limit_warning: str | None = None
+        pages_processed = 0
 
         try:
             doc = fitz.open(stream=page.body, filetype="pdf")
@@ -720,7 +1151,21 @@ class StructuredContentExtractor:
                 image_only_pages = 0
 
                 for page_idx in range(page_count):
+                    if time.monotonic() - started_at >= self.pdf_max_seconds:
+                        limit_warning = (
+                            f"PDF extraction reached time limit ({self.pdf_max_seconds:.1f}s) "
+                            f"after {pages_processed} of {total_pages} pages."
+                        )
+                        break
+                    if total_chars >= self.pdf_max_chars:
+                        limit_warning = (
+                            f"PDF extraction reached character limit ({self.pdf_max_chars:,} chars) "
+                            f"after {pages_processed} of {total_pages} pages."
+                        )
+                        break
+
                     pdf_page = doc[page_idx]
+                    pages_processed += 1
 
                     # Extract text blocks first so tables can bind to their nearest heading above.
                     raw_text_blocks: list[tuple] = []
@@ -753,12 +1198,16 @@ class StructuredContentExtractor:
                         fallback_txt = pdf_page.get_text("text") or ""
                         lines = [_WS_RE.sub(" ", ln).strip() for ln in fallback_txt.splitlines() if ln.strip()]
 
-                    # Extract structured tables if supported by installed PyMuPDF version.
+                    # 1. Bordered tables via PyMuPDF find_tables().
                     found_tables: list[tuple[str, list[list[str]]]] = []
+                    bordered_bboxes: list[tuple[float, float, float, float]] = []
                     if hasattr(pdf_page, "find_tables"):
                         try:
                             finder = pdf_page.find_tables()
                             for tbl in getattr(finder, "tables", []) or []:
+                                bbox = getattr(tbl, "bbox", None)
+                                if bbox and len(bbox) == 4:
+                                    bordered_bboxes.append(tuple(float(v) for v in bbox))  # type: ignore[arg-type]
                                 rows_raw = tbl.extract() or []
                                 cleaned_rows = [
                                     [
@@ -769,9 +1218,7 @@ class StructuredContentExtractor:
                                     if any((cell or "").strip() for cell in row)
                                 ]
                                 if len(cleaned_rows) >= 2 and any(len(r) >= 2 for r in cleaned_rows):
-                                    # Bind nearest short heading/caption positioned directly above the table.
                                     caption = ""
-                                    bbox = getattr(tbl, "bbox", None)
                                     if bbox and raw_text_blocks:
                                         top_y = float(bbox[1])
                                         above = [
@@ -786,6 +1233,12 @@ class StructuredContentExtractor:
                                     found_tables.append((caption, cleaned_rows))
                         except Exception:
                             found_tables = []
+
+                    # 2. Conservative borderless whitespace-aligned table fallback.
+                    borderless = _detect_borderless_pdf_tables(pdf_page, bordered_bboxes, raw_text_blocks)
+                    for cap, rows, _ in borderless:
+                        found_tables.append((cap, rows))
+
                     page_tables.append(found_tables)
 
                     if not lines:
@@ -794,78 +1247,107 @@ class StructuredContentExtractor:
                                 image_only_pages += 1
                         except Exception:
                             pass
+                    total_chars += sum(len(ln) for ln in lines)
                     raw_page_lines.append(lines)
 
                 # Detect repeated running headers/footers across pages (only when >= 3 pages).
                 repeated_lines: set[str] = set()
-                if page_count >= 3:
+                if pages_processed >= 3:
                     line_page_counts: dict[str, int] = {}
                     for lines in raw_page_lines:
                         boundary = set(lines[:2] + lines[-2:])
                         for ln in boundary:
                             if len(ln) <= 120:
                                 line_page_counts[ln] = line_page_counts.get(ln, 0) + 1
-                    threshold = max(3, int(page_count * 0.6))
+                    threshold = max(3, int(pages_processed * 0.6))
                     repeated_lines = {ln for ln, cnt in line_page_counts.items() if cnt >= threshold}
 
                 page_num_re = re.compile(r"^(?:page\s+\d+(?:\s+of\s+\d+)?|\d+)$", re.IGNORECASE)
+                prev_table_sig: tuple[int, tuple[str, ...]] | None = None
+                slice_limit_hit = False
 
-                for page_idx in range(page_count):
+                for page_idx in range(pages_processed):
+                    if len(slices) >= self.pdf_max_slices:
+                        slice_limit_hit = True
+                        break
                     lines = [
                         ln
                         for ln in raw_page_lines[page_idx]
                         if ln not in repeated_lines and not (len(raw_page_lines[page_idx]) > 2 and page_num_re.match(ln))
                     ]
-                    page_text = "\n".join(lines).strip()
-                    if page_text:
-                        slice_id = _make_deterministic_slice_id(
-                            f"page-{page_idx + 1}", used_ids, canonical_url=canonical_url, content_sig=page_text
+                    if lines:
+                        text_chunks = _split_lines_preserving_paragraphs(
+                            lines,
+                            max_chars=_MAX_SECTION_CHARS,
+                            hard_max=_HARD_MAX_SLICE_CHARS,
                         )
-                        slices.append(
-                            ExtractedSlice(
-                                slice_id=slice_id,
-                                kind="section",
-                                title=f"Page {page_idx + 1}" + (f" — {title[:80]}" if title else ""),
-                                content=page_text,
-                                tokens=estimate_tokens(page_text),
-                                date=doc_date,
+                        for p_idx, chunk in enumerate(text_chunks, start=1):
+                            if len(slices) >= self.pdf_max_slices:
+                                slice_limit_hit = True
+                                break
+                            hint = f"page-{page_idx + 1}" if len(text_chunks) == 1 else f"page-{page_idx + 1}-part-{p_idx}"
+                            slice_id = _make_deterministic_slice_id(
+                                hint, used_ids, canonical_url=canonical_url, content_sig=chunk
                             )
-                        )
+                            part_lbl = f" (Part {p_idx})" if len(text_chunks) > 1 else ""
+                            slices.append(
+                                ExtractedSlice(
+                                    slice_id=slice_id,
+                                    kind="section",
+                                    title=f"Page {page_idx + 1}{part_lbl}" + (f" — {title[:70]}" if title else ""),
+                                    content=chunk,
+                                    tokens=estimate_tokens(chunk),
+                                    date=doc_date,
+                                )
+                            )
 
+                    current_page_last_sig: tuple[int, tuple[str, ...]] | None = None
                     for t_idx, (caption, rows) in enumerate(page_tables[page_idx], start=1):
-                        col_count = max(len(r) for r in rows)
-                        norm_rows = [r + [""] * (col_count - len(r)) for r in rows]
-                        header = norm_rows[0]
-                        md_lines = []
-                        if caption:
-                            md_lines.append(caption)
-                        md_lines.append("| " + " | ".join(header) + " |")
-                        md_lines.append("| " + " | ".join("---" for _ in header) + " |")
-                        for row in norm_rows[1:]:
-                            md_lines.append("| " + " | ".join(row) + " |")
-                        tbl_md = "\n".join(md_lines)
-                        tbl_label = f"Page {page_idx + 1} Table {t_idx}"
-                        if caption:
-                            tbl_label += f": {caption}"
-                        elif header and any(header):
-                            tbl_label += f": {' / '.join(h for h in header[:3] if h)}"
-                        tid = _make_deterministic_slice_id(
-                            f"page-{page_idx + 1}-table-{t_idx}",
-                            used_ids,
-                            canonical_url=canonical_url,
-                            content_sig=tbl_md,
-                        )
-                        slices.append(
-                            ExtractedSlice(
-                                slice_id=tid,
-                                kind="table",
-                                title=tbl_label[:200],
-                                content=tbl_md,
-                                tokens=estimate_tokens(tbl_md),
-                                date=doc_date,
-                                provenance="table",
+                        if len(slices) >= self.pdf_max_slices:
+                            slice_limit_hit = True
+                            break
+                        header_tuple = tuple(h.lower() for h in rows[0])
+                        cur_sig = (len(rows[0]), header_tuple)
+                        cont_suffix = ""
+                        if prev_table_sig is not None and prev_table_sig == cur_sig:
+                            cont_suffix = f" (cont. from p. {page_idx})"
+                        current_page_last_sig = cur_sig
+
+                        t_chunks = _format_pdf_table_chunks(caption, rows)
+                        for c_idx, (row_suffix, tbl_md) in enumerate(t_chunks, start=1):
+                            if len(slices) >= self.pdf_max_slices:
+                                slice_limit_hit = True
+                                break
+                            tbl_label = f"Page {page_idx + 1} Table {t_idx}{cont_suffix}"
+                            if caption:
+                                tbl_label += f": {caption}"
+                            elif rows[0] and any(rows[0]):
+                                tbl_label += f": {' / '.join(h for h in rows[0][:3] if h)}"
+                            if row_suffix:
+                                tbl_label += f" {row_suffix}"
+                            tid_hint = (
+                                f"page-{page_idx + 1}-table-{t_idx}"
+                                if len(t_chunks) == 1
+                                else f"page-{page_idx + 1}-table-{t_idx}-c{c_idx}"
                             )
-                        )
+                            tid = _make_deterministic_slice_id(
+                                tid_hint,
+                                used_ids,
+                                canonical_url=canonical_url,
+                                content_sig=tbl_md,
+                            )
+                            slices.append(
+                                ExtractedSlice(
+                                    slice_id=tid,
+                                    kind="table",
+                                    title=tbl_label[:200],
+                                    content=tbl_md,
+                                    tokens=estimate_tokens(tbl_md),
+                                    date=doc_date,
+                                    provenance="table",
+                                )
+                            )
+                    prev_table_sig = current_page_last_sig
 
                 if image_only_pages > 0:
                     warnings.append(
@@ -877,9 +1359,21 @@ class StructuredContentExtractor:
                             ),
                         )
                     )
-                if total_pages > max_pages:
+                if limit_warning:
+                    warnings.append(WarningItem(code="partial", detail=limit_warning[:300]))
+                elif total_pages > max_pages:
                     warnings.append(
-                        WarningItem(code="partial", detail=f"PDF has {total_pages} pages; indexed first {max_pages}.")
+                        WarningItem(
+                            code="partial",
+                            detail=f"PDF has {total_pages} pages; indexed pages 1-{max_pages} (page limit reached).",
+                        )
+                    )
+                if slice_limit_hit:
+                    warnings.append(
+                        WarningItem(
+                            code="partial",
+                            detail=f"PDF extraction reached slice limit ({self.pdf_max_slices} slices); remaining pages omitted.",
+                        )
                     )
                 if not slices and image_only_pages == 0:
                     warnings.append(WarningItem(code="other", detail="PDF contains no extractable text."))
@@ -943,6 +1437,24 @@ class StructuredContentExtractor:
         ) -> None:
             clean = content.strip()
             if not clean:
+                return
+            # Hard invariant: no individual text slice (sections, cards, replies, reviews, PDFs)
+            # may exceed `_HARD_MAX_SLICE_CHARS`; split cleanly without discarding text.
+            if kind == "section" and len(clean) > _HARD_MAX_SLICE_CHARS:
+                parts = _split_lines_preserving_paragraphs(
+                    clean.splitlines(),
+                    max_chars=_MAX_SECTION_CHARS,
+                    hard_max=_HARD_MAX_SLICE_CHARS,
+                )
+                for p_idx, part in enumerate(parts, start=1):
+                    emit_slice(
+                        kind=kind,
+                        title=f"{title} (Part {p_idx})" if len(parts) > 1 else title,
+                        id_hint=f"{id_hint}-part-{p_idx}" if len(parts) > 1 else id_hint,
+                        content=part,
+                        provenance=provenance,
+                        explicit_date=explicit_date,
+                    )
                 return
             # Deduplicate repeated replies/blocks across paginated pages cleanly.
             norm_hash = hashlib.sha1(_WS_RE.sub(" ", clean.lower()).encode("utf-8")).hexdigest()[:20]
@@ -1022,7 +1534,11 @@ class StructuredContentExtractor:
                 anc_prov = _ancestor_provenance(el, root)
                 if anc_prov != "content":
                     current_provenance = anc_prov
-                elif _REVIEW_CLASS_RE.search(heading_text) or "customer reviews" in heading_text.lower() or "user reviews" in heading_text.lower():
+                elif (
+                    (_REVIEW_CLASS_RE.search(heading_text) and not _NON_USER_REVIEW_RE.search(heading_text))
+                    or "customer reviews" in heading_text.lower()
+                    or "user reviews" in heading_text.lower()
+                ):
                     current_provenance = "review"
                 elif "recall notice" in heading_text.lower() or "safety notice" in heading_text.lower() or "official notice" in heading_text.lower():
                     current_provenance = "notice"
@@ -1035,12 +1551,14 @@ class StructuredContentExtractor:
             if el.name in {"div", "article", "section", "li"}:
                 own_prov = _classify_container_provenance(el)
                 if own_prov in {"reply", "review"}:
-                    # Only treat leaf-ish reply/review cards (avoid swallowing an entire wrapper holding 10 replies).
+                    # Only treat leaf-ish reply/review cards (never swallow full sections holding
+                    # headings, tables, or giant reports like `#financial-review`).
                     nested_same = el.find(
                         lambda t: isinstance(t, Tag) and t is not el and _classify_container_provenance(t) == own_prov
                     )
-                    if nested_same is None:
-                        card_text = _WS_RE.sub(" ", el.get_text(" ", strip=True)).strip()
+                    has_structural_children = el.find(["h1", "h2", "h3", "h4", "table"]) is not None
+                    card_text = _WS_RE.sub(" ", el.get_text(" ", strip=True)).strip()
+                    if nested_same is None and not has_structural_children and len(card_text) <= 8000:
                         if len(card_text) >= 10:
                             flush_section()
                             current_lines = []
@@ -1171,7 +1689,7 @@ class StructuredContentExtractor:
             seen_content_hashes=seen_hashes,
         )
 
-        suspicious_links = inspect_suspicious_links_in_html(html)
+        suspicious_links = inspect_suspicious_links_in_html(html, base_url=page.final_url)
         if suspicious_links:
             warnings.append(
                 WarningItem(
@@ -1239,19 +1757,32 @@ class StructuredContentExtractor:
             _strip_hidden_and_boilerplate(soup)
             fallback_text = _WS_RE.sub(" ", soup.get_text(" ", strip=True)).strip()
             if fallback_text:
-                sid = _make_deterministic_slice_id(
-                    page_title or "content", used_ids, canonical_url=canonical_url, content_sig=fallback_text
+                fb_chunks = _split_oversized_text(
+                    fallback_text,
+                    max_chars=_MAX_SECTION_CHARS,
+                    hard_max=_HARD_MAX_SLICE_CHARS,
                 )
-                slices.append(
-                    ExtractedSlice(
-                        slice_id=sid,
-                        kind="section",
-                        title=(page_title or "Main content")[:200],
-                        content=fallback_text,
-                        tokens=estimate_tokens(fallback_text),
-                        date=extract_iso_date(fallback_text) or doc_date,
+                for idx, chunk in enumerate(fb_chunks, start=1):
+                    hint = page_title or "content"
+                    if len(fb_chunks) > 1:
+                        hint = f"{hint}-part-{idx}"
+                    sid = _make_deterministic_slice_id(
+                        hint, used_ids, canonical_url=canonical_url, content_sig=chunk
                     )
-                )
+                    slices.append(
+                        ExtractedSlice(
+                            slice_id=sid,
+                            kind="section",
+                            title=(
+                                f"{(page_title or 'Main content')[:185]} (Part {idx})"
+                                if len(fb_chunks) > 1
+                                else (page_title or "Main content")[:200]
+                            ),
+                            content=chunk,
+                            tokens=estimate_tokens(chunk),
+                            date=extract_iso_date(chunk) or doc_date,
+                        )
+                    )
             elif not page.login_detected and not page.requires_browser:
                 warnings.append(WarningItem(code="other", detail="Page contains no extractable content."))
 
@@ -1316,8 +1847,20 @@ class StructuredContentExtractor:
         flush()
         return slices
 
-    def rank_slices(self, slices: list[ExtractedSlice], query: str) -> list[SliceSummary]:
-        """Rank extracted slices using BM25+IDF, phrases, structured evidence, and boilerplate demotion."""
+    def rank_slices(
+        self,
+        slices: list[ExtractedSlice],
+        query: str,
+        *,
+        max_outline: int | None = None,
+        compact: bool = False,
+    ) -> list[SliceSummary]:
+        """Rank extracted slices using BM25+IDF, phrases, structured evidence, and boilerplate demotion.
+
+        When `compact=True`, selects a high-signal diverse top-K outline (default
+        `_DEFAULT_COMPACT_OUTLINE_K`, expanding up to `40` when many slices have strong
+        query relevance) instead of returning hundreds of low-value boilerplate stubs.
+        """
         if not slices:
             return []
 
@@ -1327,6 +1870,15 @@ class StructuredContentExtractor:
         wants_table = bool(_QUERY_TABLE_RE.search(q_lower))
         wants_recall = bool(_QUERY_RECALL_RE.search(q_lower))
         wants_legal = bool(_QUERY_LEGAL_RE.search(q_lower))
+        wants_dissent = any(w in q_lower for w in ("dissent", "dissenting", "concur", "concurring"))
+        wants_facts = any(w in q_lower for w in ("facts", "background", "procedural history"))
+        query_cases = {c.lower() for c in _LEGAL_CASE_NAME_RE.findall(query or "")}
+
+        # Gate legal ranking strictly on genuine legal-opinion markers so non-legal pages
+        # ("holding company", "food court") never receive inappropriate legal boosts.
+        page_citation_hits = sum(1 for s in slices if _STRICT_LEGAL_CITATION_RE.search(s.content) or _STRICT_LEGAL_CITATION_RE.search(s.title))
+        page_holding_hits = sum(1 for s in slices if _LEGAL_HOLDING_RE.search(s.content) or _PARTY_ARGUMENT_RE.search(s.content))
+        is_legal_doc = page_citation_hits >= 1 or page_holding_hits >= 2
 
         corpus = [
             _tokenize_for_outline(f"{s.title} {s.title} {s.content[:5000]}")
@@ -1335,7 +1887,7 @@ class StructuredContentExtractor:
         bm25_scores = BM25Scorer().score_corpus(q_tokens, corpus) if q_tokens else [0.0] * len(slices)
         max_bm25 = max(bm25_scores) if bm25_scores else 0.0
 
-        scored: list[tuple[tuple[float, int], ExtractedSlice]] = []
+        scored: list[tuple[tuple[float, int], ExtractedSlice, bool, bool, str]] = []
         for idx, s in enumerate(slices):
             raw_bm25 = bm25_scores[idx]
             norm_bm25 = (raw_bm25 / max_bm25) * 6.0 if max_bm25 > 0 else 0.0
@@ -1343,7 +1895,7 @@ class StructuredContentExtractor:
             has_relevance = raw_bm25 > 0.0 or phrase_bonus > 0.0 or not q_tokens
 
             # Structured numerical/legal/recall boost is gated on relevance so unrelated numbers don't dominate.
-            evidence_bonus = _count_structured_evidence(f"{s.title}\n{s.content[:5000]}", query) if has_relevance else 0.0
+            evidence_bonus = _count_structured_evidence(f"{s.title}\n{s.content[:5000]}", query) if (has_relevance and (not wants_legal or is_legal_doc or not any(w in q_lower for w in ("holding", "court")))) else 0.0
 
             kind_bonus = 0.0
             if s.kind == "table":
@@ -1354,37 +1906,128 @@ class StructuredContentExtractor:
             elif s.kind == "chart" and has_relevance:
                 kind_bonus += 0.8
 
-            # Provenance separation: official notices beat user reviews on recall queries.
+            # Provenance separation: official notices vs reviews; judicial holdings vs arguments/headnotes.
             provenance_adj = 0.0
-            if wants_recall:
+            legal_tag = ""
+            if wants_recall and not is_legal_doc:
                 if s.provenance == "notice":
                     provenance_adj += 2.5
                 elif s.provenance == "review":
                     provenance_adj -= 2.0
+            elif wants_legal and is_legal_doc and has_relevance:
+                has_holding_sent = bool(_LEGAL_HOLDING_RE.search(s.content))
+                has_neg_holding = bool(_NEGATIVE_HOLDING_RE.search(s.content))
+                has_party_arg = bool(_PARTY_ARGUMENT_RE.search(s.content))
+                is_headnote = bool(_LEGAL_HEADNOTE_HEADING_RE.search(s.title))
+                is_facts = bool(_LEGAL_FACTS_HEADING_RE.search(s.title))
+                is_dissent = bool(_LEGAL_DISSENT_CONCUR_HEADING_RE.search(s.title))
+                is_arg_heading = bool(_LEGAL_ARGUMENT_HEADING_RE.search(s.title))
 
-            elif wants_legal and has_relevance and _LEGAL_HOLDING_HEADING_RE.search(s.title):
-                provenance_adj += 1.3
+                if is_headnote:
+                    provenance_adj -= 1.8
+                    legal_tag = " [Headnote]"
+                elif is_dissent and not wants_dissent:
+                    provenance_adj -= 0.9
+                elif is_facts and not wants_facts:
+                    provenance_adj -= 0.8
+                elif has_holding_sent:
+                    provenance_adj += 2.4
+                    if has_neg_holding:
+                        provenance_adj += 0.5
+                        legal_tag = " [Limiting/Negative Holding]"
+                    else:
+                        legal_tag = " [Holding]"
+                elif is_arg_heading or has_party_arg:
+                    provenance_adj -= 1.6
+                    legal_tag = " [Party Argument]"
+                elif _LEGAL_HOLDING_HEADING_RE.search(s.title):
+                    provenance_adj += 1.3
+                elif _LEGAL_REASONING_HEADING_RE.search(s.title):
+                    provenance_adj += 0.6
+
+                # Multi-case safety: penalize slices citing a different case when query names one.
+                if query_cases:
+                    slice_text_l = f"{s.title} {s.content}".lower()
+                    if not any(qc in slice_text_l for qc in query_cases):
+                        slice_cases = {c.lower() for c in _LEGAL_CASE_NAME_RE.findall(s.content)}
+                        if slice_cases:
+                            provenance_adj -= 1.2
 
             # Demote generic boilerplate headings (unless query explicitly asks for them).
-            boilerplate_pen = 0.0
-            if not wants_boilerplate and _BOILERPLATE_HEADING_RE.search(s.title):
-                boilerplate_pen = 3.5
+            is_boilerplate = not wants_boilerplate and bool(_BOILERPLATE_HEADING_RE.search(s.title))
+            boilerplate_pen = 3.5 if is_boilerplate else 0.0
 
             # Gently demote tiny heading-only/stub fragments.
             length_pen = 1.0 if len(s.content.strip()) < 25 else 0.0
 
             total = norm_bm25 + phrase_bonus + evidence_bonus + kind_bonus + provenance_adj - boilerplate_pen - length_pen
-            scored.append(((-round(total, 6), idx), s))
+            scored.append(((-round(total, 6), idx), s, has_relevance, is_boilerplate, legal_tag))
 
         scored.sort(key=lambda pair: pair[0])
+
+        tag_by_id = {s.slice_id: tag for _, s, _, _, tag in scored}
+
+        if compact:
+            target_k = max(1, max_outline or _DEFAULT_COMPACT_OUTLINE_K)
+            ceiling_k = min(200, max(target_k, 40))
+            selected: list[ExtractedSlice] = []
+            selected_ids: set[str] = set()
+
+            # 1. Include non-boilerplate relevant slices up to target_k (expand up to ceiling_k if strongly relevant).
+            for key, s, has_rel, is_bp, _ in scored:
+                if is_bp:
+                    continue
+                if len(selected) < target_k:
+                    if has_rel or len(selected) < min(target_k, 6):
+                        selected.append(s)
+                        selected_ids.add(s.slice_id)
+                elif len(selected) < ceiling_k and has_rel and (-key[0]) >= 3.0:
+                    selected.append(s)
+                    selected_ids.add(s.slice_id)
+
+            # 2. Preserve kind diversity: ensure top relevant table & chart slices survive top-K.
+            for kind_name in ("table", "chart"):
+                if any(s.kind == kind_name for s in selected):
+                    continue
+                for _, s, has_rel, is_bp, _ in scored:
+                    if not is_bp and has_rel and s.kind == kind_name and s.slice_id not in selected_ids:
+                        if len(selected) >= target_k and len(selected) > 2:
+                            for rev_i in range(len(selected) - 1, 0, -1):
+                                if selected[rev_i].kind == "section":
+                                    selected_ids.discard(selected[rev_i].slice_id)
+                                    selected[rev_i] = s
+                                    selected_ids.add(s.slice_id)
+                                    break
+                        else:
+                            selected.append(s)
+                            selected_ids.add(s.slice_id)
+                        break
+
+            # 3. Fallback if query matched zero non-boilerplate slices.
+            if not selected:
+                for _, s, _, _, _ in scored[: min(target_k, 6)]:
+                    selected.append(s)
+
+            rank_pos = {s.slice_id: pos for pos, (_, s, _, _, _) in enumerate(scored)}
+            selected.sort(key=lambda s: rank_pos[s.slice_id])
+            chosen = selected[:200]
+        else:
+            chosen = [s for _, s, _, _, _ in scored[:200]]
+
+        def _fmt_title(sl: ExtractedSlice) -> str:
+            t = tag_by_id.get(sl.slice_id, "")
+            if t and t.lower() not in sl.title.lower():
+                return (sl.title + t)[:200]
+            return sl.title
+
         return [
             SliceSummary(
                 slice_id=s.slice_id,
                 kind=s.kind,
-                title=s.title,
+                title=_fmt_title(s),
                 tokens=s.tokens,
             )
-            for _, s in scored[:200]
+            for s in chosen
         ]
 
     def build_outline(self, page: FetchedPage, query: str) -> PageOutline:

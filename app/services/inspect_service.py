@@ -34,6 +34,7 @@ class InspectService:
         page_cache: SQLitePageCache | None = None,
         version_tracker: PageVersionTracker | None = None,
         max_slices: int = 200,
+        compact_outline_limit: int = 24,
     ) -> None:
         self.fetcher = fetcher
         self.extractor = extractor
@@ -41,6 +42,7 @@ class InspectService:
         self.page_cache = page_cache
         self.version_tracker = version_tracker
         self.max_slices = max_slices
+        self.compact_outline_limit = max(1, min(compact_outline_limit, max_slices))
 
     async def inspect(self, request: InspectRequest) -> InspectResponse:
         """Inspect a webpage URL and return compact, query-ranked slices."""
@@ -64,6 +66,8 @@ class InspectService:
             all_slices, page_warnings, meta = self.extractor.extract_all(page)
             if self.page_cache is not None and self.page_cache.enabled and request.account is None and not page.login_detected:
                 serialized_warnings = [w.model_dump() for w in page_warnings]
+                # Store page-level warnings once (not duplicated onto every slice row).
+                self.page_cache.set_page_warnings(request.url, serialized_warnings)
                 self.page_cache.set_slices(
                     request.url,
                     [
@@ -74,7 +78,7 @@ class InspectService:
                             "content": s.content,
                             "tokens": s.tokens,
                             "date": s.date or meta.published_date,
-                            "warnings": serialized_warnings + [w.model_dump() for w in s.warnings],
+                            "warnings": [w.model_dump() for w in s.warnings],
                         }
                         for s in all_slices
                     ],
@@ -99,7 +103,12 @@ class InspectService:
                 )
                 version_warnings.extend(ver.warnings)
 
-            slices = self.extractor.rank_slices(all_slices, request.query)[: self.max_slices]
+            slices = self.extractor.rank_slices(
+                all_slices,
+                request.query,
+                max_outline=self.compact_outline_limit,
+                compact=True,
+            )[: self.max_slices]
             warnings = list(page_warnings) + version_warnings
         else:
             outline = self.extractor.build_outline(page=page, query=request.query)

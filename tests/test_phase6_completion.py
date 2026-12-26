@@ -463,7 +463,7 @@ def test_find_scans_snippets_and_suspicious_links_without_dropping_facts(tmp_pat
 
     html_flags = inspect_suspicious_links_in_html(
         '<html><body><a href="https://ok.example.org">OK</a>'
-        '<a href="javascript:void(0)">JS</a>'
+        '<a href="javascript:alert(1)">JS</a>'
         '<a href="https://evil.example.org/trap" style="display:none">Hidden</a></body></html>'
     )
     assert "unsafe_scheme" in html_flags

@@ -121,6 +121,13 @@ class SecurityFilter(Protocol):
 
 
 _SUSPICIOUS_URL_SCHEME_RE = re.compile(r"^\s*(?:javascript|data|vbscript|file)\s*:", re.IGNORECASE)
+_BENIGN_JS_NOOP_RE = re.compile(r"^\s*javascript\s*:\s*(?:void\s*(?:\(\s*0\s*\)|0)|;)?\s*;?\s*$", re.IGNORECASE)
+_BENIGN_CONTACT_SCHEME_RE = re.compile(r"^\s*(?:mailto|tel)\s*:", re.IGNORECASE)
+_DECEPTIVE_CSS_RE = re.compile(
+    r"(?:opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$)|font-size\s*:\s*0(?:px|em|rem|pt|%)|"
+    r"text-indent\s*:\s*-\d{3,}px|left\s*:\s*-\d{3,}px|top\s*:\s*-\d{3,}px)",
+    re.IGNORECASE,
+)
 _PHISHING_HOST_RE = re.compile(
     r"(?:login|signin|verify|account|security|auth)[-_](?:check|verify|update|confirm|portal|secure)\.",
     re.IGNORECASE,
@@ -128,12 +135,33 @@ _PHISHING_HOST_RE = re.compile(
 _REDIRECT_PARAM_KEYS = frozenset({"redirect", "redirect_url", "next", "url", "target", "goto", "dest", "continue"})
 
 
+def is_deceptive_hidden_style(style: str) -> bool:
+    """Return True for stealth CSS hiding (white-on-white, zero font/opacity, off-screen)."""
+    if not style:
+        return False
+    if _DECEPTIVE_CSS_RE.search(style):
+        return True
+    fg_match = _COLOR_DECL_RE.search(style)
+    if not fg_match:
+        return False
+    fg_raw = fg_match.group(1)
+    fg_norm = _norm_css_color(fg_raw)
+    bg_match = _BG_DECL_RE.search(style)
+    if not bg_match:
+        return bool(_WHITE_VALUE_RE.match(fg_raw))
+    return fg_norm == _norm_css_color(bg_match.group(1))
+
+
 def inspect_suspicious_url(url: str) -> list[str]:
-    """Return security-risk labels for a URL without flagging ordinary external links."""
+    """Return security-risk labels for a URL without flagging ordinary UI/contact links."""
     if not url or not url.strip():
         return []
     raw = url.strip()
     flags: list[str] = []
+
+    # Benign no-op UI handlers and contact schemes are never executed or fetched.
+    if _BENIGN_JS_NOOP_RE.match(raw) or _BENIGN_CONTACT_SCHEME_RE.match(raw):
+        return []
 
     if _SUSPICIOUS_URL_SCHEME_RE.match(raw):
         flags.append("unsafe_scheme")
@@ -173,10 +201,15 @@ def inspect_suspicious_url(url: str) -> list[str]:
     return list(dict.fromkeys(flags))
 
 
-def inspect_suspicious_links_in_html(html: str) -> list[str]:
-    """Scan HTML anchors for unsafe schemes, phishing URLs, unsafe redirects, or hidden links."""
+def inspect_suspicious_links_in_html(html: str, *, base_url: str | None = None) -> list[str]:
+    """Scan HTML anchors for unsafe schemes, phishing URLs, unsafe redirects, or malicious hidden links.
+
+    Distinguishes decorative/accessibility icons and ordinary same-origin navigation from
+    hidden external traps or links carrying prompt-injection directives.
+    """
     if not html:
         return []
+    base_host = (urlparse(base_url).hostname or "").lower().lstrip("www.") if base_url else ""
     soup = BeautifulSoup(html, "html.parser")
     findings: list[str] = []
     for anchor in soup.find_all("a", href=True):
@@ -184,15 +217,40 @@ def inspect_suspicious_links_in_html(html: str) -> list[str]:
             continue
         href = str(anchor.get("href", "")).strip()
         flags = inspect_suspicious_url(href)
+        findings.extend(flags)
+
         style = str(anchor.get("style", ""))
+        aria_hidden = str(anchor.get("aria-hidden", "")).lower() == "true"
         is_hidden = (
             anchor.has_attr("hidden")
-            or str(anchor.get("aria-hidden", "")).lower() == "true"
+            or aria_hidden
             or is_hidden_html_style(style)
         )
-        if is_hidden and href and not href.startswith("#"):
+        if not is_hidden or not href or href.startswith("#"):
+            continue
+        if _BENIGN_JS_NOOP_RE.match(href) or _BENIGN_CONTACT_SCHEME_RE.match(href):
+            continue
+
+        anchor_text = anchor.get_text(" ", strip=True)
+        has_injection_text = bool(detect_injection_labels(anchor_text))
+        is_deceptive = is_deceptive_hidden_style(style)
+        in_nav_chrome = anchor.find_parent(["nav", "header", "footer"]) is not None
+
+        # Determine whether link points to an external HTTP(S) host.
+        parsed_href = urlparse(href)
+        href_host = (parsed_href.hostname or "").lower().lstrip("www.")
+        is_relative = not parsed_href.scheme and not href.startswith("//")
+        is_external = bool(href_host) and (not base_host or href_host != base_host)
+
+        # Skip benign aria-hidden decorative icons / relative nav links with no risky cues.
+        if not flags and not has_injection_text and not is_deceptive:
+            if aria_hidden and len(anchor_text) <= 3:
+                continue
+            if is_relative or (in_nav_chrome and not is_external):
+                continue
+
+        if has_injection_text or flags or is_deceptive or is_external:
             findings.append("hidden_anchor")
-        findings.extend(flags)
     return list(dict.fromkeys(findings))
 
 
