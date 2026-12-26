@@ -83,6 +83,14 @@ _ACCOUNTING_POLICY_SLICE_RE = re.compile(
     r"\b(note\s+1\b|accounting\s+policies|basis\s+of\s+presentation|recently\s+issued\s+accounting)\b",
     re.IGNORECASE,
 )
+_FIN_TOC_TABLE_RE = re.compile(
+    r"\b(?:index\s+to\s+(?:consolidated\s+)?financial\s+statements|table\s+of\s+contents)\b",
+    re.IGNORECASE,
+)
+_FIN_NUMERIC_AMOUNT_RE = re.compile(r"(?:[$€£¥]\s*\d|\b\d{1,3}(?:,\d{3})+\b|\(\s*\d{1,3}(?:,\d{3})+\s*\))")
+_CURRENCY_SYMBOL_ONLY_RE = re.compile(r"^[$€£¥]$")
+_PCT_OR_CLOSE_ONLY_RE = re.compile(r"^[%)\]]+$")
+_OPEN_PAREN_ONLY_RE = re.compile(r"^[\(\[]+$")
 _QUERY_REVIEW_RE = re.compile(r"\b(reviews?|ratings?|testimonials?|customers?\s+say|feedback|complaints?)\b", re.IGNORECASE)
 _YEAR_4_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
 
@@ -219,12 +227,20 @@ def _make_deterministic_slice_id(
         idx += 1
 
 
-def _expand_tr_list_to_grid(tr_tags: list[Tag], table: Tag) -> list[list[str]]:
-    """Expand HTML `<tr>` rows into a 2D grid resolving `rowspan` and `colspan` safely."""
+def _expand_tr_list_to_grid_with_spans(
+    tr_tags: list[Tag], table: Tag
+) -> tuple[list[list[str]], list[list[int]]]:
+    """Expand HTML `<tr>` rows into `(grid, span_ids)` resolving `rowspan` and `colspan`.
+
+    Adjacent cells in the same row share the same integer `span_id` if and only if they
+    originated from the same HTML cell's `colspan` expansion.
+    """
     grid: list[list[str]] = []
-    # Pending rowspan entries: col_idx -> (text, remaining_rows)
-    rowspans: dict[int, tuple[str, int]] = {}
+    span_grid: list[list[int]] = []
+    # Pending rowspan entries: col_idx -> (text, remaining_rows, span_id)
+    rowspans: dict[int, tuple[str, int, int]] = {}
     max_cols = 0
+    next_span_id = 1
 
     for tr in tr_tags:
         cells = [
@@ -236,17 +252,19 @@ def _expand_tr_list_to_grid(tr_tags: list[Tag], table: Tag) -> list[list[str]]:
             continue
 
         row: list[str] = []
+        srow: list[int] = []
         col_idx = 0
 
         def _consume_rowspans() -> None:
             nonlocal col_idx
             while col_idx in rowspans:
-                text, rem = rowspans[col_idx]
+                text, rem, sid = rowspans[col_idx]
                 row.append(text)
+                srow.append(sid)
                 if rem <= 1:
                     del rowspans[col_idx]
                 else:
-                    rowspans[col_idx] = (text, rem - 1)
+                    rowspans[col_idx] = (text, rem - 1, sid)
                 col_idx += 1
 
         for cell in cells:
@@ -261,10 +279,13 @@ def _expand_tr_list_to_grid(tr_tags: list[Tag], table: Tag) -> list[list[str]]:
             except (TypeError, ValueError):
                 rowspan = 1
 
+            sid = next_span_id
+            next_span_id += 1
             for _ in range(colspan):
                 row.append(text)
+                srow.append(sid)
                 if rowspan > 1:
-                    rowspans[col_idx] = (text, rowspan - 1)
+                    rowspans[col_idx] = (text, rowspan - 1, sid)
                 col_idx += 1
 
         # Drain trailing active rowspans past the last explicit cell.
@@ -273,13 +294,229 @@ def _expand_tr_list_to_grid(tr_tags: list[Tag], table: Tag) -> list[list[str]]:
                 _consume_rowspans()
             else:
                 row.append("")
+                srow.append(next_span_id)
+                next_span_id += 1
                 col_idx += 1
 
         if any(cell for cell in row):
             grid.append(row)
+            span_grid.append(srow)
             max_cols = max(max_cols, len(row))
 
-    return [r + [""] * (max_cols - len(r)) for r in grid]
+    padded_grid: list[list[str]] = []
+    padded_spans: list[list[int]] = []
+    for r, sr in zip(grid, span_grid):
+        pad = max_cols - len(r)
+        if pad > 0:
+            padded_grid.append(r + [""] * pad)
+            extra = list(range(next_span_id, next_span_id + pad))
+            next_span_id += pad
+            padded_spans.append(sr + extra)
+        else:
+            padded_grid.append(r)
+            padded_spans.append(sr)
+    return padded_grid, padded_spans
+
+
+def _expand_tr_list_to_grid(tr_tags: list[Tag], table: Tag) -> list[list[str]]:
+    """Expand HTML `<tr>` rows into a 2D grid resolving `rowspan` and `colspan` safely."""
+    grid, _ = _expand_tr_list_to_grid_with_spans(tr_tags, table)
+    return grid
+
+
+def _is_blank_or_currency_or_punct(value: str) -> bool:
+    v = (value or "").strip()
+    return (
+        not v
+        or bool(_CURRENCY_SYMBOL_ONLY_RE.match(v))
+        or bool(_PCT_OR_CLOSE_ONLY_RE.match(v))
+        or bool(_OPEN_PAREN_ONLY_RE.match(v))
+    )
+
+
+def _is_prefix_symbol(value: str) -> bool:
+    v = (value or "").strip()
+    return bool(v) and (bool(_CURRENCY_SYMBOL_ONLY_RE.match(v)) or bool(_OPEN_PAREN_ONLY_RE.match(v)))
+
+
+def _is_suffix_symbol(value: str) -> bool:
+    v = (value or "").strip()
+    return bool(v) and bool(_PCT_OR_CLOSE_ONLY_RE.match(v))
+
+
+def _can_merge_col_pair_forward(
+    merged: list[list[str]], spans: list[list[int]], c: int
+) -> bool:
+    """Return True if column `c` can losslessly merge forward into `c + 1`."""
+    saw_evidence = False
+    for row, srow in zip(merged, spans):
+        left = (row[c] or "").strip()
+        right = (row[c + 1] or "").strip()
+        if srow[c] == srow[c + 1]:
+            if left:
+                saw_evidence = True
+            continue
+        if not left:
+            continue
+        if _is_prefix_symbol(left) and (not right or bool(re.search(r"\d", right))):
+            if right:
+                saw_evidence = True
+            continue
+        return False
+    return saw_evidence
+
+
+def _can_merge_col_pair_backward(
+    merged: list[list[str]], spans: list[list[int]], c: int
+) -> bool:
+    """Return True if column `c` can losslessly merge backward into `c - 1`."""
+    saw_evidence = False
+    for row, srow in zip(merged, spans):
+        left = (row[c - 1] or "").strip()
+        right = (row[c] or "").strip()
+        if srow[c - 1] == srow[c]:
+            if right:
+                saw_evidence = True
+            continue
+        if not right:
+            continue
+        if _is_suffix_symbol(right) and (not left or bool(re.search(r"\d", left))):
+            if left:
+                saw_evidence = True
+            continue
+        return False
+    return saw_evidence
+
+
+def _compress_table_grid(
+    grid: list[list[str]],
+    span_grid: list[list[int]] | None = None,
+    *,
+    header_row_count: int = 1,
+) -> list[list[str]]:
+    """Compress Inline XBRL/layout table bloat without losing any distinct value, sign, or unit.
+
+    1. Removes columns that are completely empty across all rows.
+    2. Iteratively merges adjacent columns that are pure colspan pairs or paired with
+       standalone currency/open-paren prefix columns (`$`, `(`) or suffix columns (`%`, `)`),
+       preserving real multi-subcolumn headers (e.g. `Revenue` over distinct `Q1` / `Q2`).
+    3. Deduplicates strictly identical adjacent columns in multi-row tables.
+    4. Within non-header rows, replaces consecutive repeated non-numeric colspan labels
+       with `""` while keeping column count/alignment intact.
+    """
+    if not grid:
+        return grid
+    col_count = max(len(r) for r in grid)
+    norm = [r + [""] * (col_count - len(r)) for r in grid]
+    if span_grid is None:
+        # Fallback: unique span_id per cell (disables colspan-only assumptions).
+        spans: list[list[int]] = []
+        sid = 1
+        for row in norm:
+            srow: list[int] = []
+            for _ in row:
+                srow.append(sid)
+                sid += 1
+            spans.append(srow)
+    else:
+        next_sid = max((max(sr) for sr in span_grid if sr), default=0) + 1
+        spans = []
+        for sr in span_grid:
+            pad = col_count - len(sr)
+            if pad > 0:
+                extra = list(range(next_sid, next_sid + pad))
+                next_sid += pad
+                spans.append(list(sr) + extra)
+            else:
+                spans.append(list(sr))
+
+    # 1. Drop completely empty spacer columns.
+    non_empty_cols = [c for c in range(col_count) if any((row[c] or "").strip() for row in norm)]
+    if not non_empty_cols:
+        return []
+    merged = [[row[c] for c in non_empty_cols] for row in norm]
+    spans = [[srow[c] for c in non_empty_cols] for srow in spans]
+
+    # 2. Fixed-point lossless merge of colspan pairs and currency/paren/percent spacer columns.
+    changed = True
+    while changed and len(merged[0]) > 1:
+        changed = False
+        c = 0
+        while c < (len(merged[0]) - 1):
+            if _can_merge_col_pair_forward(merged, spans, c):
+                for row, srow in zip(merged, spans):
+                    left = (row[c] or "").strip()
+                    right = (row[c + 1] or "").strip()
+                    if srow[c] == srow[c + 1]:
+                        row[c + 1] = right
+                    elif left and right and _is_prefix_symbol(left):
+                        row[c + 1] = f"{left}{right}"
+                    elif left and not right:
+                        row[c + 1] = left
+                    # Keep the span_id of the surviving target cell so further merges still detect
+                    # genuine parent colspan groups across the collapsed pair.
+                    row.pop(c)
+                    srow.pop(c)
+                changed = True
+                continue
+            c += 1
+
+        c = 1
+        while c < len(merged[0]):
+            if _can_merge_col_pair_backward(merged, spans, c):
+                for row, srow in zip(merged, spans):
+                    left = (row[c - 1] or "").strip()
+                    right = (row[c] or "").strip()
+                    if srow[c - 1] == srow[c]:
+                        row[c - 1] = left
+                    elif left and right and _is_suffix_symbol(right):
+                        row[c - 1] = f"{left}{right}"
+                    elif right and not left:
+                        row[c - 1] = right
+                    row.pop(c)
+                    srow.pop(c)
+                changed = True
+                continue
+            c += 1
+
+    # 3. Drop strictly identical adjacent columns (same value in EVERY row).
+    #    Requires >= 2 rows (or matching span_id) so distinct equal values in a 1-row table survive.
+    if len(merged[0]) > 1:
+        keep_cols = [0]
+        for col_idx in range(1, len(merged[0])):
+            prev_idx = keep_cols[-1]
+            same_values = all(
+                (row[col_idx] or "").strip() == (row[prev_idx] or "").strip()
+                for row in merged
+            )
+            same_span = all(
+                srow[col_idx] == srow[prev_idx]
+                for srow in spans
+            )
+            if same_values and (same_span or len(merged) >= 2):
+                continue
+            keep_cols.append(col_idx)
+        merged = [[row[k] for k in keep_cols] for row in merged]
+        spans = [[srow[k] for k in keep_cols] for srow in spans]
+
+    # 4. Within non-header rows, blank consecutive duplicate non-numeric labels (keeps alignment!).
+    #    Skips header rows so multi-subcolumn headers (`| Revenue | Revenue |` over `Q1 | Q2`) stay intact.
+    for r_idx, row in enumerate(merged):
+        if r_idx < header_row_count:
+            continue
+        prev_label = ""
+        for idx, val in enumerate(row):
+            cur = (val or "").strip()
+            if not cur:
+                prev_label = ""
+                continue
+            is_numeric_like = bool(re.search(r"\d", cur)) or _is_blank_or_currency_or_punct(cur)
+            if not is_numeric_like and len(cur) >= 3 and cur.lower() == prev_label:
+                row[idx] = ""
+            else:
+                prev_label = cur.lower() if (not is_numeric_like and len(cur) >= 3) else ""
+
+    return merged
 
 
 def _extract_table_chunks(table: Tag) -> tuple[str, list[tuple[str, str]]]:
@@ -314,12 +551,16 @@ def _extract_table_chunks(table: Tag) -> tuple[str, list[tuple[str, str]]]:
     if not all_trs:
         return caption, []
 
-    grid = _expand_tr_list_to_grid(all_trs, table)
+    grid, span_grid = _expand_tr_list_to_grid_with_spans(all_trs, table)
     if not grid:
         return caption, []
 
-    header_row_count = len(_expand_tr_list_to_grid(thead_trs, table)) if thead_trs else 1
-    header_row_count = min(header_row_count, len(grid))
+    raw_header_row_count = len(_expand_tr_list_to_grid(thead_trs, table)) if thead_trs else 1
+    grid = _compress_table_grid(grid, span_grid, header_row_count=raw_header_row_count)
+    if not grid:
+        return caption, []
+
+    header_row_count = min(raw_header_row_count, len(grid))
     col_count = max(len(r) for r in grid)
 
     header_rows = grid[:header_row_count]
@@ -2112,11 +2353,39 @@ class StructuredContentExtractor:
                 elif slice_years and s.kind == "table":
                     year_adj -= 2.2
 
-            # Financial-statement precision: prefer consolidated statement tables over Note 1 policies.
+            # Financial-statement precision: demote Index/TOC tables, boost numeric statement tables,
+            # and demote Note 1 accounting policies unless explicitly requested.
             fin_adj = 0.0
             if wants_fin_stmt and not wants_acct_policy:
-                if _FIN_STMT_SLICE_RE.search(f"{s.title} {s.content[:240]}"):
-                    fin_adj += 1.8
+                wants_index = any(w in q_lower for w in ("index", "table of contents", "contents"))
+                is_fin_toc = (
+                    s.kind == "table"
+                    and not wants_index
+                    and (
+                        bool(_FIN_TOC_TABLE_RE.search(s.content[:400]))
+                        or (
+                            bool(re.search(r"\|\s*page\s*\|", s.content[:400], re.IGNORECASE))
+                            and not _FIN_NUMERIC_AMOUNT_RE.search(s.content)
+                        )
+                    )
+                )
+                if is_fin_toc:
+                    fin_adj -= 4.0
+                elif s.kind == "table" and _FIN_NUMERIC_AMOUNT_RE.search(s.content):
+                    if _FIN_STMT_SLICE_RE.search(f"{s.title} {s.content[:300]}"):
+                        fin_adj += 2.4
+                    elif re.search(
+                        r"\b(?:total\s+net\s+sales|total\s+revenue|net\s+income|total\s+assets|"
+                        r"total\s+liabilities|operating\s+activities|shareholders'?\s+equity|"
+                        r"stockholders'?\s+equity|gross\s+margin|operating\s+income)\b",
+                        s.content,
+                        re.IGNORECASE,
+                    ):
+                        fin_adj += 1.6
+                    elif _ACCOUNTING_POLICY_SLICE_RE.search(s.title):
+                        fin_adj -= 1.4
+                elif _FIN_STMT_SLICE_RE.search(f"{s.title} {s.content[:240]}"):
+                    fin_adj += 0.8
                 elif _ACCOUNTING_POLICY_SLICE_RE.search(s.title):
                     fin_adj -= 1.4
 
