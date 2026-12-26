@@ -64,7 +64,14 @@ class InspectService:
         # Extract once and reuse for both slice caching and query-ranked outline generation.
         if isinstance(self.extractor, StructuredContentExtractor):
             all_slices, page_warnings, meta = self.extractor.extract_all(page)
-            if self.page_cache is not None and self.page_cache.enabled and request.account is None and not page.login_detected:
+            page_cacheable = bool(getattr(page, "cacheable", True))
+            if (
+                self.page_cache is not None
+                and self.page_cache.enabled
+                and request.account is None
+                and not page.login_detected
+                and page_cacheable
+            ):
                 serialized_warnings = [w.model_dump() for w in page_warnings]
                 # Store page-level warnings once (not duplicated onto every slice row).
                 self.page_cache.set_page_warnings(request.url, serialized_warnings)
@@ -87,6 +94,7 @@ class InspectService:
                 self.version_tracker is not None
                 and request.account is None
                 and not page.login_detected
+                and page_cacheable
                 and all_slices
             ):
                 snapshot_text = "\n\n".join(f"## {s.title}\n{s.content}" for s in all_slices)

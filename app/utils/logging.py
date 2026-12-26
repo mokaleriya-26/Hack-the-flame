@@ -37,9 +37,16 @@ _SENSITIVE_KEYS = frozenset(
 )
 
 _SECRET_PATTERN = re.compile(
-    r"(?i)\b(password|set-cookie|cookie|authorization|x[-_]api[-_]key|api[_-]?key|csrf[_-]?token|_csrf|"
+    r"(?i)\b(authorization)\s*([:=])\s*['\"]?(?:(?:bearer|basic|digest|token)\s+)?[^\s,'\";}]+['\"]?"
+    r"|\b(password|set-cookie|cookie|x[-_]api[-_]key|api[_-]?key|csrf[_-]?token|_csrf|"
     r"session[_-]?id|sid|secret|token|pass)\s*([:=])\s*['\"]?[^\s,'\";}]+['\"]?"
 )
+
+
+def _redact_match(match: re.Match[str]) -> str:
+    if match.group(1) is not None:
+        return f"{match.group(1)}{match.group(2)}[REDACTED]"
+    return f"{match.group(3)}{match.group(4)}[REDACTED]"
 
 
 def redact_mapping(data: dict[str, Any]) -> dict[str, Any]:
@@ -63,7 +70,7 @@ class _RedactingFilter(logging.Filter):
             rendered = record.getMessage()
         except Exception:
             return True
-        scrubbed = _SECRET_PATTERN.sub(r"\1\2[REDACTED]", rendered)
+        scrubbed = _SECRET_PATTERN.sub(_redact_match, rendered)
         if scrubbed != rendered:
             record.msg = scrubbed
             record.args = ()

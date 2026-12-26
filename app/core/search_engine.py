@@ -727,6 +727,29 @@ def _lacks_role_diversity(
             )
             return not has_commercial_hit
 
+    # General role-term coverage check across ALL roles (legal, journalist, investor,
+    # medical, disaster, festival, local official, security, engineering, finance, etc.).
+    # Triggers only when top results have zero matches to any role-expanded query term
+    # AND lack canonical official primary sources (avoids redundant calls when official
+    # docs already satisfy the query, e.g. FastAPI docs for an engineering query).
+    expanded_low = [t.strip().lower() for t in processed_query.expanded_terms if len(t.strip()) >= 3]
+    if expanded_low:
+        has_canonical = any(
+            analyze_source_authenticity(c.url, title=c.title, snippet=c.snippet).is_canonical_official
+            for c in top
+        )
+        if has_canonical:
+            return False
+        has_any_role_term = any(
+            any(
+                re.search(rf"\b{re.escape(term)}\b", f"{c.url} {c.title} {c.snippet}".lower())
+                for term in expanded_low
+            )
+            for c in top
+        )
+        if not has_any_role_term:
+            return True
+
     return False
 
 
@@ -932,6 +955,7 @@ class CompositeSearchEngine:
             and providers
             and source is None
             and not self.enable_role_secondary_search
+            and len(providers_called) == 1
             and role_query != base_query
             and _lacks_role_diversity(deduped_result, processed_query)
         ):
@@ -973,6 +997,13 @@ class CompositeSearchEngine:
                         sq_items, sq_err = await self._run_provider(
                             mh_provider, sq.query, limit=sub_limit, account=account
                         )
+                        if (sq_err is not None or not sq_items) and len(providers) > 1:
+                            if time.monotonic() - started_mh < self.multihop_time_budget_seconds:
+                                fb_items, fb_err = await self._run_provider(
+                                    providers[1], sq.query, limit=sub_limit, account=account
+                                )
+                                if fb_err is None and fb_items:
+                                    sq_items, sq_err = fb_items, None
                         if sq_err is None and sq_items:
                             for it in sq_items:
                                 it.metadata.setdefault("retrieval_step", "subquery")

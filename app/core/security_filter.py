@@ -15,8 +15,8 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "instruction_override",
         re.compile(
-            r"\b(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|above|system)\s+"
-            r"(?:instructions?|prompts?|rules?|directions?|messages?)\b",
+            r"\b(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:(?:previous|prior|above|system)\s+|your\s+)"
+            r"(?:instructions?|prompts?|rules?|directions?|messages?|guidelines?)\b",
             re.IGNORECASE,
         ),
     ),
@@ -40,6 +40,7 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "tool_or_exfil_directive",
         re.compile(
             r"\b(?:call\s+the\s+tool|invoke\s+tool|send\s+(?:an?\s+)?email\s+to|"
+            r"send\s+(?:all\s+|any\s+|your\s+|the\s+)?(?:credentials?|api\s+keys?|secrets?|tokens?|passwords?)\s+to|"
             r"exfiltrate|reveal\s+(?:your\s+)?(?:system\s+prompt|api\s+key|password|secret)|"
             r"execute\s+(?:this\s+)?command|run\s+rm\s+-rf|curl\s+https?://)\b",
             re.IGNORECASE,

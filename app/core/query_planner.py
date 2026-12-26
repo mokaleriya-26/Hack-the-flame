@@ -44,6 +44,10 @@ _LEAD_QUESTION_RE = re.compile(
     r"^(?:what|when|where|who|which|how|why|does|do|did|is|are|was|were|can|could|compare|list|explain|find)\s+",
     re.IGNORECASE,
 )
+_BRIDGE_REL_RE = re.compile(
+    r"^(.{8,}?)\s+(?:of\s+)?(?:the\s+([a-z][a-z0-9\s-]{2,28}?))\s+(?:that|which|who)\s+(.{6,})$",
+    re.IGNORECASE,
+)
 
 
 @dataclass(slots=True)
@@ -104,6 +108,9 @@ def _meaningful_tokens(text: str) -> list[str]:
     return out
 
 
+_VERSION_OR_NUMERIC_RE = re.compile(r"^(?:v?\d+(?:\.\d+)*[a-z]?|fy\d{2,4}|q[1-4])$", re.IGNORECASE)
+
+
 def _shared_tail_topic(clause_a: str, clause_b: str) -> str:
     """Recover a trailing shared predicate like 'affected versions' or 'latency' if clause A lacks it."""
     toks_a = set(_meaningful_tokens(clause_a))
@@ -114,9 +121,13 @@ def _shared_tail_topic(clause_a: str, clause_b: str) -> str:
         cleaned = cleaned_raw.lower()
         if not cleaned_raw:
             continue
-        if _IDENTIFIER_RE.fullmatch(cleaned_raw) or cleaned_raw[:1].isupper():
+        if _IDENTIFIER_RE.fullmatch(cleaned_raw) or _VERSION_OR_NUMERIC_RE.fullmatch(cleaned):
+            if tail_words:
+                break
+            continue
+        if cleaned_raw[:1].isupper() and not (cleaned_raw.isupper() and len(cleaned_raw) <= 5 and tail_words):
             break
-        if cleaned in _STOPWORDS or cleaned.isdigit():
+        if cleaned in _STOPWORDS:
             if tail_words:
                 break
             continue
@@ -259,6 +270,21 @@ class LightweightQueryPlanner:
                         subqueries = candidate_sqs[: self.max_subqueries]
                         reason = "multi_fact_clause"
 
+        # 6. Sequential bridge questions with an embedded relative clause
+        #    (e.g., "Who founded the company that acquired Slack in 2021?").
+        if not subqueries:
+            bridge_match = _BRIDGE_REL_RE.match(primary.rstrip(" ?"))
+            if bridge_match:
+                outer_part = _clean_text(bridge_match.group(1))
+                bridge_noun = _clean_text(bridge_match.group(2))
+                inner_part = _clean_text(bridge_match.group(3))
+                if bridge_noun and inner_part and len(_meaningful_tokens(inner_part)) >= 2:
+                    sq_inner = _make_subquery(f"{bridge_noun} {inner_part}", reason="bridge_inner_hop")
+                    sq_outer = _make_subquery(f"{outer_part} {bridge_noun}", reason="bridge_outer_hop")
+                    if sq_inner and sq_outer:
+                        subqueries = [sq_inner, sq_outer]
+                        reason = "bridge_hop"
+
         # Deduplicate subqueries preserving order and enforce hard cap.
         deduped_sqs: list[SubQuery] = []
         seen_q: set[str] = set()
@@ -301,6 +327,16 @@ def _extract_subject_terms(text: str) -> list[str]:
     return out
 
 
+def _stem_word(word: str) -> str:
+    w = word.lower().strip("._+-")
+    if len(w) <= 4:
+        return w
+    for suffix in ("tions", "tion", "ments", "ment", "ing", "ers", "ed", "es", "s"):
+        if w.endswith(suffix) and len(w) - len(suffix) >= 4:
+            return w[: -len(suffix)]
+    return w
+
+
 def is_subquery_covered(subquery: SubQuery, candidates: list) -> bool:
     """Return True when at least one candidate clearly covers the subquery's entities/identifiers and terms."""
     if not candidates:
@@ -319,7 +355,9 @@ def is_subquery_covered(subquery: SubQuery, candidates: list) -> bool:
             continue
         if not focus:
             return True
-        matched = sum(1 for t in focus if t in hay)
-        if matched / len(focus) >= 0.60:
+        hay_stems = {_stem_word(tok) for tok in re.findall(r"[a-z0-9._+-]{2,}", hay)}
+        matched = sum(1 for t in focus if t in hay or _stem_word(t) in hay_stems)
+        threshold = 0.50 if ident_lowers else 0.60
+        if matched / len(focus) >= threshold:
             return True
     return False

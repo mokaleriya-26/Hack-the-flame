@@ -88,6 +88,51 @@ def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool
     )
 
 
+def _parse_ipv4_part(part: str) -> int | None:
+    """Parse a single decimal, octal, or hexadecimal IPv4 component."""
+    if not part:
+        return None
+    low = part.lower()
+    if low.startswith("0x"):
+        if len(low) == 2 or not all(ch in "0123456789abcdef" for ch in low[2:]):
+            return None
+        return int(low, 16)
+    if len(low) > 1 and low.startswith("0"):
+        if not all(ch in "01234567" for ch in low[1:]):
+            return None
+        return int(low, 8)
+    if not low.isdigit():
+        return None
+    return int(low, 10)
+
+
+def _parse_non_canonical_ipv4(hostname: str) -> ipaddress.IPv4Address | None:
+    """Parse decimal/hex/octal/shorthand IPv4 literals (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1)."""
+    parts = hostname.split(".")
+    if not (1 <= len(parts) <= 4):
+        return None
+    nums: list[int] = []
+    for p in parts:
+        val = _parse_ipv4_part(p)
+        if val is None or val < 0:
+            return None
+        nums.append(val)
+    if len(nums) == 1:
+        ip_int = nums[0]
+        if ip_int > 0xFFFFFFFF:
+            return None
+        return ipaddress.IPv4Address(ip_int)
+    if any(n > 0xFF for n in nums[:-1]):
+        return None
+    remaining_bits = 8 * (5 - len(nums))
+    if nums[-1] >= (1 << remaining_bits):
+        return None
+    ip_int = nums[-1]
+    for i, n in enumerate(nums[:-1]):
+        ip_int |= n << (8 * (3 - i))
+    return ipaddress.IPv4Address(ip_int)
+
+
 def validate_public_url(
     url: str,
     *,
@@ -115,11 +160,11 @@ def validate_public_url(
     if hostname in _BLOCKED_HOSTNAMES or hostname.endswith(".localhost"):
         raise UnsafeURLError(f"Blocked internal hostname: {hostname}")
 
-    # Direct IP literal check
+    # Direct IP literal check (canonical IPv4/IPv6 plus non-canonical IPv4 encodings).
     try:
-        ip_literal = ipaddress.ip_address(hostname)
+        ip_literal: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(hostname)
     except ValueError:
-        ip_literal = None
+        ip_literal = _parse_non_canonical_ipv4(hostname)
 
     if ip_literal is not None:
         if _is_disallowed_ip(ip_literal):
@@ -246,13 +291,23 @@ class SafeHttpClient:
         else:
             allowed_origin = None
 
+        initial_origin = url_origin(current_url)
         async with self._build_client(timeout) as client:
             for redirect_count in range(self.max_redirects + 1):
+                if redirect_count > 0:
+                    # Never let response Set-Cookie headers leak across redirect hops.
+                    client.cookies.clear()
                 hop_headers = dict(req_headers)
                 hop_headers.setdefault(
                     "User-Agent",
                     build_domain_user_agent(self.user_agent, current_url, self.sec_user_agent_contact),
                 )
+                same_initial_origin = url_origin(current_url) == initial_origin
+                if not same_initial_origin:
+                    # Strip any caller-supplied Cookie / Authorization headers on cross-origin redirects.
+                    for hk in list(hop_headers.keys()):
+                        if hk.lower() in {"cookie", "authorization"}:
+                            hop_headers.pop(hk, None)
                 if clean_cookie and allowed_origin and url_origin(current_url) == allowed_origin:
                     hop_headers["Cookie"] = clean_cookie
 

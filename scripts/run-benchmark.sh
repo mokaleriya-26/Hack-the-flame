@@ -154,30 +154,78 @@ async function play() {
     throw new Error("BENCHMARK_URL must use HTTPS unless it points to a loopback host");
   }
   let runKey;
+  const RETRY_MAX_MS = 120_000;
+  const RETRY_MAX_ATTEMPTS = 12;
+  const RETRY_BASE_DELAY_MS = 500;
+  const RETRY_MAX_DELAY_MS = 15_000;
+  const TRANSIENT_STATUSES = new Set([500, 502, 503, 504]);
+
+  function backoffDelayMs(attempt) {
+    const exp = Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * 2 ** Math.min(attempt, 10));
+    const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(exp * 0.25)));
+    return exp + jitter;
+  }
+
+  function isTransientFetchError(error) {
+    if (!error) return false;
+    if (error.name === "TimeoutError" || error.name === "AbortError") return true;
+    const msg = String(error.message || "").toLowerCase();
+    const code = String(error.cause?.code || error.code || "").toUpperCase();
+    if (["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ENOTFOUND", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"].includes(code)) {
+      return true;
+    }
+    return error.name === "TypeError" && (msg.includes("fetch failed") || msg.includes("network"));
+  }
+
   async function request(path, data, retryStep = false) {
-    const giveUpAt = Date.now() + 120_000;
+    const giveUpAt = Date.now() + RETRY_MAX_MS;
+    let attempt = 0;
     for (;;) {
-      const response = await fetch(new URL(path, service), {
-        method: data === undefined ? "GET" : "POST",
-        headers: { "Content-Type": "application/json", ...(runKey && { Authorization: `Bearer ${runKey}` }) },
-        body: data === undefined ? undefined : JSON.stringify(data),
-        redirect: "error",
-        signal: AbortSignal.timeout(30000),
-      });
+      attempt += 1;
+      let response;
+      try {
+        response = await fetch(new URL(path, service), {
+          method: data === undefined ? "GET" : "POST",
+          headers: { "Content-Type": "application/json", ...(runKey && { Authorization: `Bearer ${runKey}` }) },
+          body: data === undefined ? undefined : JSON.stringify(data),
+          redirect: "error",
+          signal: AbortSignal.timeout(30000),
+        });
+      } catch (error) {
+        if (retryStep && isTransientFetchError(error) && attempt < RETRY_MAX_ATTEMPTS) {
+          const wait = backoffDelayMs(attempt - 1);
+          if (Date.now() + wait <= giveUpAt) {
+            const reason = error?.cause?.code || error?.name || "network_error";
+            console.error(`Transient request error on ${path} (attempt ${attempt}/${RETRY_MAX_ATTEMPTS}): ${reason}; retrying in ${wait}ms`);
+            await sleep(wait);
+            continue;
+          }
+        }
+        throw new Error(`Request to ${path} failed after ${attempt} attempt(s): ${error?.cause?.code || error?.message || "network_error"}`);
+      }
+
       const answer = await response.json().catch((error) => {
-        if (response.status !== 429) throw error;
-        return null;
+        if (response.status === 429 || TRANSIENT_STATUSES.has(response.status)) return null;
+        throw error;
       });
       if (response.status === 429) {
         const retry = response.headers.get("Retry-After");
         const message = answer?.error?.message ?? "Benchmark request rate limit reached.";
         const parsedDate = Date.parse(retry ?? "");
         const wait = retry && /^\d+$/.test(retry) ? Number(retry) * 1000 : Number.isNaN(parsedDate) ? 1000 : Math.max(0, parsedDate - Date.now());
-        if (retryStep && Date.now() + wait <= giveUpAt) {
+        if (retryStep && attempt < RETRY_MAX_ATTEMPTS && Date.now() + wait <= giveUpAt) {
           await sleep(wait);
           continue;
         }
         throw new Error(retry ? `${message} (Retry-After: ${retry})` : message);
+      }
+      if (retryStep && TRANSIENT_STATUSES.has(response.status) && attempt < RETRY_MAX_ATTEMPTS) {
+        const wait = backoffDelayMs(attempt - 1);
+        if (Date.now() + wait <= giveUpAt) {
+          console.error(`Transient HTTP ${response.status} on ${path} (attempt ${attempt}/${RETRY_MAX_ATTEMPTS}); retrying in ${wait}ms`);
+          await sleep(wait);
+          continue;
+        }
       }
       if (!response.ok) throw new Error(answer?.error?.message ?? `Benchmark service returned HTTP ${response.status}`);
       return answer;
@@ -202,11 +250,24 @@ async function play() {
   console.log(`Result (keep private): ${new URL(`/run#${runId}.${runKey}`, service)}`);
 
   const started = new Set();
-  const replies = [];
+  let replies = [];
   let wake;
   let last;
   for (;;) {
-    const step = await request(path + "/steps", { replies: replies.splice(0) }, true);
+    const batch = replies.slice();
+    const batchIds = new Set(batch.map((r) => r.callId));
+    let step;
+    try {
+      step = await request(path + "/steps", { replies: batch }, true);
+    } catch (error) {
+      if (replies.length) {
+        throw new Error(`${error.message} (${replies.length} pending repl${replies.length === 1 ? "y" : "ies"} preserved in memory; resume this run using the same private handle.)`);
+      }
+      throw error;
+    }
+    if (batchIds.size) {
+      replies = replies.filter((r) => !batchIds.has(r.callId));
+    }
     const place = step.place === null ? "" : `, place ${step.place} in line`;
     const progress = `${step.state}${place}: ${step.progress.done} of ${step.progress.total} tasks played`;
     if (progress !== last) console.log(last = progress);

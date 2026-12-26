@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Mapping, Protocol
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -201,6 +201,22 @@ def _extract_login_form(html: str, page_url: str) -> tuple[str, dict[str, str], 
     return action_url, form_data, user_field, pass_field
 
 
+def _response_forbids_shared_cache(headers: Mapping[str, str]) -> bool:
+    """Return True if response headers indicate private, uncacheable, or cookie-varying content."""
+    lowered = {k.lower(): v for k, v in headers.items()}
+    cc = lowered.get("cache-control", "").lower()
+    if any(tok in cc for tok in ("private", "no-store")):
+        return True
+    vary = lowered.get("vary", "").lower()
+    if vary:
+        vary_tokens = {tok.strip() for tok in vary.split(",")}
+        if vary_tokens & {"cookie", "authorization", "*"}:
+            return True
+    if "set-cookie" in lowered:
+        return True
+    return False
+
+
 @dataclass(slots=True)
 class FetchedPage:
     """Raw fetched response payload and metadata (never logged in full)."""
@@ -219,6 +235,7 @@ class FetchedPage:
     notes: list[str] = field(default_factory=list)
     extra_pages: list[tuple[str, bytes]] = field(default_factory=list)
     pagination_truncated: bool = False
+    cacheable: bool = True
 
 
 class WebpageFetcher(Protocol):
@@ -624,6 +641,13 @@ class SafeWebpageFetcher:
                 )
                 notes.extend(page_notes)
 
+        is_cacheable = (
+            account is None
+            and not login_detected
+            and not extra_pages
+            and response.status_code == 200
+            and not _response_forbids_shared_cache(response.headers)
+        )
         page = FetchedPage(
             url=url,
             final_url=final_url,
@@ -639,16 +663,14 @@ class SafeWebpageFetcher:
             notes=notes,
             extra_pages=extra_pages,
             pagination_truncated=pagination_truncated,
+            cacheable=is_cacheable,
         )
 
-        # Cache ONLY unauthenticated, non-login-gated, non-paginated single-page responses.
+        # Cache ONLY unauthenticated, non-login-gated, non-paginated, cacheable single-page responses.
         if (
             self.cache is not None
             and self.cache.enabled
-            and account is None
-            and not login_detected
-            and not extra_pages
-            and response.status_code == 200
+            and is_cacheable
         ):
             self.cache.set_page(
                 url,

@@ -328,6 +328,12 @@ _NON_EN_LOCALE_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _EDITION_YEAR_RE = re.compile(r"(?<!\d)(20[1-3]\d)(?!\d)")
+_SUPERSEDED_SNIPPET_RE = re.compile(
+    r"\b(?:obsoleted\s+by|superseded\s+by|replaced\s+by|deprecated\s+in\s+favor\s+of|"
+    r"deprecated\s+and\s+no\s+longer|no\s+longer\s+maintained|archived\s+and\s+no\s+longer)\b",
+    re.IGNORECASE,
+)
+_HISTORICAL_DOC_INTENT_RE = re.compile(r"\b(?:deprecated|obsolete|obsoleted|superseded|archived|legacy|old\s+version)\b", re.IGNORECASE)
 
 
 def _extract_doc_version(url: str) -> tuple[str, str, str] | None:
@@ -417,6 +423,7 @@ class BM25RankingEngine:
         has_final_rfc = any(_FINAL_RFC_URL_RE.search((c.url or "").lower()) for c in candidates)
         wants_draft = "draft" in processed_query.normalized_query.lower()
         wants_chronology = bool(_CHRONOLOGY_QUERY_RE.search(processed_query.normalized_query))
+        wants_superseded = processed_query.is_historical or bool(_HISTORICAL_DOC_INTENT_RE.search(processed_query.normalized_query))
 
         # Edition-year preference for recency queries that do not pin a specific year.
         max_edition_year: int | None = None
@@ -431,6 +438,27 @@ class BM25RankingEngine:
                         years_found.append(y_val)
             if len(set(years_found)) >= 2:
                 max_edition_year = max(years_found)
+
+        # Conservative newest-authoritative year baseline when a non-historical, undated query
+        # has both recent and significantly older dated candidates (>= 2-year span).
+        max_auth_pub_year: int | None = None
+        if not processed_query.is_historical and not query_has_year:
+            ref_year = (self.reference_date or date.today()).year
+            auth_years: list[int] = []
+            for c in candidates:
+                if not c.published_date or len(c.published_date) < 4 or not c.published_date[:4].isdigit():
+                    continue
+                c_auth = analyze_source_authenticity(c.url, title=c.title, snippet=c.snippet)
+                if c_auth.is_suspicious or c_auth.kind == "mirror":
+                    continue
+                c_trust = self.trust_scorer.score(
+                    url=c.url, title=c.title, snippet=c.snippet, published_date=c.published_date
+                )
+                y_pub = int(c.published_date[:4])
+                if c_trust.score >= 0.65 and 1990 <= y_pub <= ref_year + 1:
+                    auth_years.append(y_pub)
+            if auth_years and (max(auth_years) - min(auth_years)) >= 2:
+                max_auth_pub_year = max(auth_years)
 
         # Track official hosts that have at least one unprefixed / `/en/` English candidate.
         hosts_with_en: set[str] = set()
@@ -555,6 +583,10 @@ class BM25RankingEngine:
                     version_adj -= 0.14
             if has_final_rfc and not wants_draft and _DRAFT_SPEC_URL_RE.search(path_c):
                 version_adj -= 0.10
+            # Demote documents that explicitly declare themselves obsoleted/superseded/deprecated
+            # unless the user is asking for historical/archived docs or pinning an explicit ID (e.g. RFC 7231).
+            if not wants_superseded and not query_num_ids and _SUPERSEDED_SNIPPET_RE.search(f"{candidate.title} {candidate.snippet}"):
+                version_adj -= 0.14
             if wants_chronology and has_query_match:
                 if _CHRONOLOGY_URL_RE.search(path_c):
                     version_adj += 0.08
@@ -577,6 +609,17 @@ class BM25RankingEngine:
                         version_adj += 0.06
                     else:
                         version_adj -= 0.06
+
+            # Conservative freshness separation when newer authoritative dated counterparts
+            # exist in the pool for a non-historical, undated query.
+            if max_auth_pub_year is not None and has_query_match and not auth.is_suspicious and auth.kind != "mirror":
+                eff_pub_str = freshness.effective_date or candidate.published_date
+                if eff_pub_str and len(eff_pub_str) >= 4 and eff_pub_str[:4].isdigit():
+                    eff_pub_year = int(eff_pub_str[:4])
+                    if eff_pub_year == max_auth_pub_year and trust.score >= 0.65:
+                        version_adj += 0.05
+                    elif max_auth_pub_year - eff_pub_year >= 3:
+                        version_adj -= 0.05
 
             # Prefer unprefixed / English URLs over non-English localized paths on the same host
             # when the query is ASCII/English and an English counterpart exists.
