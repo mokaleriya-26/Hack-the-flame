@@ -16,7 +16,7 @@ from bs4 import BeautifulSoup
 
 from app.api.schemas import AccountCredentials, SourceHint
 from app.core.freshness_checker import extract_iso_date
-from app.core.query_planner import LightweightQueryPlanner, is_subquery_covered
+from app.core.query_planner import LightweightQueryPlanner, extract_bridge_entity, is_subquery_covered
 from app.core.query_processor import ProcessedQuery
 from app.core.trust_scorer import analyze_source_authenticity
 from app.services.exceptions import ServiceError
@@ -991,22 +991,39 @@ class CompositeSearchEngine:
                     sub_limit = max(5, min(10, cap // 2))
                     for item in collected:
                         item.metadata.setdefault("retrieval_step", "primary")
+                    seen_mh_queries: set[str] = {base_query.lower()}
+                    bridge_entity: str | None = None
                     for sq in missing_sqs[: self.multihop_max_subqueries]:
                         if time.monotonic() - started_mh >= self.multihop_time_budget_seconds:
                             break
+                        effective_q = sq.query
+                        step_label = "subquery"
+                        if sq.reason == "bridge_outer_hop" and bridge_entity:
+                            effective_q = f"{bridge_entity} {sq.query}".strip()[:180]
+                            step_label = "bridge_hop2"
+                        q_key = effective_q.lower()
+                        if q_key in seen_mh_queries:
+                            continue
+                        seen_mh_queries.add(q_key)
                         sq_items, sq_err = await self._run_provider(
-                            mh_provider, sq.query, limit=sub_limit, account=account
+                            mh_provider, effective_q, limit=sub_limit, account=account
                         )
                         if (sq_err is not None or not sq_items) and len(providers) > 1:
                             if time.monotonic() - started_mh < self.multihop_time_budget_seconds:
                                 fb_items, fb_err = await self._run_provider(
-                                    providers[1], sq.query, limit=sub_limit, account=account
+                                    providers[1], effective_q, limit=sub_limit, account=account
                                 )
                                 if fb_err is None and fb_items:
                                     sq_items, sq_err = fb_items, None
                         if sq_err is None and sq_items:
+                            if sq.reason == "bridge_inner_hop" and bridge_entity is None:
+                                bridge_entity = extract_bridge_entity(
+                                    sq_items, exclude_text=processed_query.normalized_query
+                                )
                             for it in sq_items:
-                                it.metadata.setdefault("retrieval_step", "subquery")
+                                it.metadata.setdefault("retrieval_step", step_label)
+                                if step_label == "bridge_hop2" and bridge_entity:
+                                    it.metadata.setdefault("bridge_entity", bridge_entity)
                             # Interleave subquery recoveries with primary results so multi-hop
                             # evidence is never truncated off past `cap`.
                             interleaved_mh: list[CandidateDocument] = []

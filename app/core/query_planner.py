@@ -48,6 +48,25 @@ _BRIDGE_REL_RE = re.compile(
     r"^(.{8,}?)\s+(?:of\s+)?(?:the\s+([a-z][a-z0-9\s-]{2,28}?))\s+(?:that|which|who)\s+(.{6,})$",
     re.IGNORECASE,
 )
+_BRIDGE_PARTICIPIAL_RE = re.compile(
+    r"^(.{8,}?)\s+(?:of\s+)?(?:the\s+([a-z][a-z0-9\s-]{2,28}?))\s+"
+    r"((?:launched|founded|acquired|owned|created|developed|built|released|published|authored|"
+    r"directed|composed|hosted|operated|manufactured|designed|invented|written|established|formed)"
+    r"\s+(?:in|by|at|on|under|for|after|before)\s+.{3,})$",
+    re.IGNORECASE,
+)
+_ENTITY_CANDIDATE_RE = re.compile(r"\b([A-Z][A-Za-z0-9&'-]{1,24}(?:\s+[A-Z][A-Za-z0-9&'-]{1,24}){0,2})\b")
+_GENERIC_TITLE_STARTS = frozenset(
+    {
+        "the", "this", "that", "these", "those", "how", "what", "when", "where",
+        "who", "which", "why", "official", "overview", "introduction", "about",
+        "wikipedia", "list", "guide", "home", "page", "article", "news", "report",
+        "section", "chapter", "table", "figure", "january", "february", "march",
+        "april", "may", "june", "july", "august", "september", "october", "november",
+        "december", "monday", "tuesday", "wednesday", "thursday", "friday",
+        "saturday", "sunday", "generic", "unrelated", "result", "search",
+    }
+)
 
 
 @dataclass(slots=True)
@@ -270,10 +289,11 @@ class LightweightQueryPlanner:
                         subqueries = candidate_sqs[: self.max_subqueries]
                         reason = "multi_fact_clause"
 
-        # 6. Sequential bridge questions with an embedded relative clause
-        #    (e.g., "Who founded the company that acquired Slack in 2021?").
+        # 6. Sequential bridge questions with an embedded relative or participial clause
+        #    (e.g., "Who founded the company that acquired Slack in 2021?" or
+        #     "Which subsidiary of Alphabet operates the video platform launched in 2005?").
         if not subqueries:
-            bridge_match = _BRIDGE_REL_RE.match(primary.rstrip(" ?"))
+            bridge_match = _BRIDGE_REL_RE.match(primary.rstrip(" ?")) or _BRIDGE_PARTICIPIAL_RE.match(primary.rstrip(" ?"))
             if bridge_match:
                 outer_part = _clean_text(bridge_match.group(1))
                 bridge_noun = _clean_text(bridge_match.group(2))
@@ -335,6 +355,44 @@ def _stem_word(word: str) -> str:
         if w.endswith(suffix) and len(w) - len(suffix) >= 4:
             return w[: -len(suffix)]
     return w
+
+
+def extract_bridge_entity(candidates: list, *, exclude_text: str = "") -> str | None:
+    """Extract at most one grounded intermediate entity strictly from retrieved hop-1 text.
+
+    Never invents entities not present in retrieved titles/snippets. Returns None when
+    no clear candidate stands out above generic/excluded words.
+    """
+    if not candidates:
+        return None
+    excluded = {t.lower() for t in re.findall(r"[A-Za-z0-9]{2,}", exclude_text or "")}
+    counts: dict[str, int] = {}
+    originals: dict[str, str] = {}
+    for cand in candidates[:5]:
+        title = str(getattr(cand, "title", "") or "")
+        snippet = str(getattr(cand, "snippet", "") or "")
+        # Weight title mentions higher than snippet mentions.
+        for text, weight in ((title, 2), (snippet, 1)):
+            for raw in _ENTITY_CANDIDATE_RE.findall(text):
+                cleaned = raw.strip(" '-&")
+                words = cleaned.split()
+                if not words:
+                    continue
+                if words[0].lower() in _GENERIC_TITLE_STARTS:
+                    continue
+                if all(w.lower() in excluded or w.lower() in _STOPWORDS for w in words):
+                    continue
+                if len(cleaned) < 3:
+                    continue
+                key = cleaned.lower()
+                counts[key] = counts.get(key, 0) + weight
+                originals.setdefault(key, cleaned)
+    if not counts:
+        return None
+    best_key, best_score = max(counts.items(), key=lambda kv: (kv[1], -len(kv[0].split())))
+    if best_score < 2:
+        return None
+    return originals[best_key]
 
 
 def is_subquery_covered(subquery: SubQuery, candidates: list) -> bool:
