@@ -197,3 +197,193 @@ def test_sqlite_multithreaded_concurrent_access_and_cleanup(tmp_path: Path) -> N
     SQLiteSearchCache(sub_db).set("x", {"ok": True})
     shutil.rmtree(sub)
     assert not sub.exists()
+
+
+# ---------------------------------------------------------------------------
+# Phase 9.2: Shared path-keyed WAL initialization synchronization regressions
+# ---------------------------------------------------------------------------
+
+def test_concurrent_first_init_with_barrier_and_wal_runs_once(tmp_path: Path) -> None:
+    """Test A: 8 barrier-synchronized threads hit a brand-new DB simultaneously."""
+    from app.utils.sqlite_lock import active_lock_count
+
+    db = tmp_path / "barrier_init.db"
+    sc = SQLiteSearchCache(db, enabled=True, ttl_seconds=60)
+    workers = 8
+    barrier = threading.Barrier(workers)
+    errors: list[Exception] = []
+
+    def _run(idx: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            sc.set(f"b-{idx}", {"worker": idx})
+            assert sc.get(f"b-{idx}") == {"worker": idx}
+        except Exception as exc:  # pragma: no cover - captured for assertion
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_run, args=(i,)) for i in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    for i in range(workers):
+        assert sc.get(f"b-{i}") == {"worker": i}, f"missing write for worker {i}"
+    assert active_lock_count() == 0
+
+    with closing(sqlite3.connect(str(db), timeout=5.0)) as conn:
+        assert str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower() == "wal"
+
+    shutil.rmtree(tmp_path / "missing", ignore_errors=True)
+
+
+def test_multiple_store_instances_sharing_one_db_path(tmp_path: Path) -> None:
+    """Test B: Distinct instances of same & different store classes share one lock."""
+    from app.utils.sqlite_lock import active_lock_count
+
+    db = tmp_path / "shared_instances.db"
+    # Mix relative/resolved forms to verify path normalization maps to the same lock.
+    sc_a = SQLiteSearchCache(db, enabled=True, ttl_seconds=60)
+    sc_b = SQLiteSearchCache(db.parent / "." / db.name, enabled=True, ttl_seconds=60)
+    pc = SQLitePageCache(db, enabled=True, ttl_seconds=60)
+    vt = PageVersionTracker(db, enabled=True)
+
+    barrier = threading.Barrier(8)
+    errors: list[Exception] = []
+
+    def _run(idx: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            if idx % 4 == 0:
+                sc_a.set(f"a-{idx}", {"src": "a", "idx": idx})
+                assert sc_a.get(f"a-{idx}") == {"src": "a", "idx": idx}
+            elif idx % 4 == 1:
+                sc_b.set(f"b-{idx}", {"src": "b", "idx": idx})
+                assert sc_b.get(f"b-{idx}") == {"src": "b", "idx": idx}
+            elif idx % 4 == 2:
+                pc.set_page(f"https://example.org/{idx}", {"body": f"p-{idx}".encode("utf-8"), "status_code": 200})
+                assert pc.get_page(f"https://example.org/{idx}") is not None
+            else:
+                res = vt.record_observation(f"https://example.org/v/{idx}", f"Version {idx}")
+                assert res.change_kind == "initial"
+                assert vt.get_latest(f"https://example.org/v/{idx}") is not None
+        except Exception as exc:  # pragma: no cover - captured for assertion
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_run, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert sc_b.get("a-0") == {"src": "a", "idx": 0}
+    assert sc_a.get("b-1") == {"src": "b", "idx": 1}
+    assert sc_b.get("a-4") == {"src": "a", "idx": 4}
+    assert sc_a.get("b-5") == {"src": "b", "idx": 5}
+    assert pc.get_page("https://example.org/2")["body"] == b"p-2"
+    assert vt.get_latest("https://example.org/v/3").content == "Version 3"
+    assert active_lock_count() == 0
+
+
+def test_repeated_concurrent_init_stress_10_iterations() -> None:
+    """Test C: Repeat barrier-synchronized brand-new DB init 10 times + immediate cleanup."""
+    from app.utils.sqlite_lock import active_lock_count
+
+    for iteration in range(10):
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f"flame_stress_{iteration}_"))
+        try:
+            db = tmp_dir / "stress.db"
+            sc1 = SQLiteSearchCache(db, enabled=True, ttl_seconds=60)
+            sc2 = SQLiteSearchCache(db, enabled=True, ttl_seconds=60)
+            pc = SQLitePageCache(db, enabled=True, ttl_seconds=60)
+            vt = PageVersionTracker(db, enabled=True)
+            barrier = threading.Barrier(8)
+            errors: list[Exception] = []
+
+            def _worker(idx: int) -> None:
+                try:
+                    barrier.wait(timeout=5.0)
+                    target = sc1 if idx % 2 == 0 else sc2
+                    target.set(f"k-{idx}", {"iter": iteration, "idx": idx})
+                    assert target.get(f"k-{idx}") == {"iter": iteration, "idx": idx}
+                    if idx < 4:
+                        pc.set_page(f"https://example.org/{iteration}/{idx}", {"body": b"ok", "status_code": 200})
+                    else:
+                        vt.record_observation(f"https://example.org/{iteration}/{idx}", f"iter {iteration} idx {idx}")
+                except Exception as exc:  # pragma: no cover - captured for assertion
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            assert errors == [], f"iteration {iteration} errors: {errors}"
+            for i in range(8):
+                assert sc1.get(f"k-{i}") == {"iter": iteration, "idx": i}, f"iter {iteration} missing k-{i}"
+            assert active_lock_count() == 0
+        finally:
+            shutil.rmtree(tmp_dir)
+        assert not tmp_dir.exists()
+
+
+def test_init_exception_closes_conn_keeps_uninitialized_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test D: Failed init closes conn, keeps _initialized=False, and later retry succeeds."""
+    from app.utils.sqlite_lock import active_lock_count
+
+    real_connect = sqlite3.connect
+    tracked: list[_TrackingConnection] = []
+    fail_once = {"flag": True}
+
+    class _FailFirstCreateConn(_TrackingConnection):
+        def execute(self, sql, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if fail_once["flag"] and "CREATE TABLE" in str(sql).upper():
+                fail_once["flag"] = False
+                raise sqlite3.OperationalError("simulated first init failure")
+            return super().execute(sql, *args, **kwargs)
+
+    def _spy(*args, **kwargs):  # type: ignore[no-untyped-def]
+        proxy = _FailFirstCreateConn(real_connect(*args, **kwargs))
+        tracked.append(proxy)
+        return proxy
+
+    monkeypatch.setattr(sqlite3, "connect", _spy)
+
+    db_dir = tmp_path / "recover_dir"
+    db = db_dir / "recover.db"
+    sc = SQLiteSearchCache(db, enabled=True, ttl_seconds=60)
+
+    # Direct _connect() must propagate initialization failure without swallowing it.
+    with pytest.raises(sqlite3.OperationalError, match="simulated first init failure"):
+        sc._connect()
+
+    assert tracked and tracked[0].closed is True
+    assert sc._initialized is False
+    assert active_lock_count() == 0
+
+    # Subsequent valid initialization must succeed and persist data.
+    sc.set("after-recover", {"ok": True})
+    assert sc._initialized is True
+    assert sc.get("after-recover") == {"ok": True}
+    assert all(c.closed for c in tracked)
+
+    # Verify WAL pragma is NOT re-executed on subsequent connections once initialized.
+    wal_calls: list[str] = []
+
+    class _WalSpyConn(_TrackingConnection):
+        def execute(self, sql, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if "JOURNAL_MODE" in str(sql).upper():
+                wal_calls.append(str(sql))
+            return super().execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: _WalSpyConn(real_connect(*a, **kw)))
+    assert sc.get("after-recover") == {"ok": True}
+    assert wal_calls == []
+
+    shutil.rmtree(db_dir)
+    assert not db_dir.exists()

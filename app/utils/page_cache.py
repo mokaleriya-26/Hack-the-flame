@@ -11,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from app.utils.sqlite_lock import SQLITE_BUSY_TIMEOUT_MS, sqlite_init_lock
 from app.utils.url_utils import normalize_url
 
 logger = logging.getLogger("flame.page_cache")
@@ -39,30 +40,33 @@ class SQLitePageCache:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS};")
             if not self._initialized:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS page_cache (
-                        canonical_url TEXT PRIMARY KEY,
-                        payload_json TEXT NOT NULL,
-                        expires_at REAL NOT NULL
-                    )
-                    """
-                )
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS slice_cache (
-                        canonical_url TEXT NOT NULL,
-                        slice_id TEXT NOT NULL,
-                        payload_json TEXT NOT NULL,
-                        expires_at REAL NOT NULL,
-                        PRIMARY KEY (canonical_url, slice_id)
-                    )
-                    """
-                )
-                conn.commit()
-                self._initialized = True
+                with sqlite_init_lock(self.db_path):
+                    if not self._initialized:
+                        conn.execute("PRAGMA journal_mode=WAL;")
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS page_cache (
+                                canonical_url TEXT PRIMARY KEY,
+                                payload_json TEXT NOT NULL,
+                                expires_at REAL NOT NULL
+                            )
+                            """
+                        )
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS slice_cache (
+                                canonical_url TEXT NOT NULL,
+                                slice_id TEXT NOT NULL,
+                                payload_json TEXT NOT NULL,
+                                expires_at REAL NOT NULL,
+                                PRIMARY KEY (canonical_url, slice_id)
+                            )
+                            """
+                        )
+                        conn.commit()
+                        self._initialized = True
             return conn
         except Exception:
             conn.close()

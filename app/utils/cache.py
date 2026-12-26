@@ -11,6 +11,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from app.utils.sqlite_lock import SQLITE_BUSY_TIMEOUT_MS, sqlite_init_lock
+
 logger = logging.getLogger("flame.cache")
 
 
@@ -56,19 +58,22 @@ class SQLiteSearchCache:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS};")
             if not self._initialized:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS search_cache (
-                        cache_key TEXT PRIMARY KEY,
-                        payload_json TEXT NOT NULL,
-                        expires_at REAL NOT NULL
-                    )
-                    """
-                )
-                conn.commit()
-                self._initialized = True
+                with sqlite_init_lock(self.db_path):
+                    if not self._initialized:
+                        conn.execute("PRAGMA journal_mode=WAL;")
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS search_cache (
+                                cache_key TEXT PRIMARY KEY,
+                                payload_json TEXT NOT NULL,
+                                expires_at REAL NOT NULL
+                            )
+                            """
+                        )
+                        conn.commit()
+                        self._initialized = True
             return conn
         except Exception:
             conn.close()

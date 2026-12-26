@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from app.api.schemas import WarningItem
 from app.core.freshness_checker import extract_iso_date, extract_labeled_dates
+from app.utils.sqlite_lock import SQLITE_BUSY_TIMEOUT_MS, sqlite_init_lock
 from app.utils.url_utils import normalize_url
 
 logger = logging.getLogger("flame.versions")
@@ -149,29 +150,32 @@ class PageVersionTracker:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS};")
             if not self._initialized:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS page_versions (
-                        version_id TEXT PRIMARY KEY,
-                        canonical_url TEXT NOT NULL,
-                        content_hash TEXT NOT NULL,
-                        normalized_hash TEXT NOT NULL,
-                        captured_at REAL NOT NULL,
-                        content TEXT NOT NULL,
-                        metadata_json TEXT NOT NULL
-                    )
-                    """
-                )
-                conn.execute(
-                    """
-                    CREATE INDEX IF NOT EXISTS idx_page_versions_url_time
-                    ON page_versions (canonical_url, captured_at DESC)
-                    """
-                )
-                conn.commit()
-                self._initialized = True
+                with sqlite_init_lock(self.db_path):
+                    if not self._initialized:
+                        conn.execute("PRAGMA journal_mode=WAL;")
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS page_versions (
+                                version_id TEXT PRIMARY KEY,
+                                canonical_url TEXT NOT NULL,
+                                content_hash TEXT NOT NULL,
+                                normalized_hash TEXT NOT NULL,
+                                captured_at REAL NOT NULL,
+                                content TEXT NOT NULL,
+                                metadata_json TEXT NOT NULL
+                            )
+                            """
+                        )
+                        conn.execute(
+                            """
+                            CREATE INDEX IF NOT EXISTS idx_page_versions_url_time
+                            ON page_versions (canonical_url, captured_at DESC)
+                            """
+                        )
+                        conn.commit()
+                        self._initialized = True
             return conn
         except Exception:
             conn.close()
