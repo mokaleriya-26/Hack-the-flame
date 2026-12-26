@@ -587,8 +587,10 @@ class BM25RankingEngine:
                 version_adj -= 0.10
             # Demote documents that explicitly declare themselves obsoleted/superseded/deprecated
             # unless the user is asking for historical/archived docs or pinning an explicit ID (e.g. RFC 7231).
+            superseded_penalized = False
             if not wants_superseded and not query_num_ids and _SUPERSEDED_SNIPPET_RE.search(f"{candidate.title} {candidate.snippet}"):
                 version_adj -= 0.14
+                superseded_penalized = True
             if wants_chronology and has_query_match:
                 if _CHRONOLOGY_URL_RE.search(path_c):
                     version_adj += 0.08
@@ -620,7 +622,7 @@ class BM25RankingEngine:
                     eff_pub_year = int(eff_pub_str[:4])
                     if eff_pub_year == max_auth_pub_year and trust.score >= 0.65:
                         version_adj += 0.05
-                    elif max_auth_pub_year - eff_pub_year >= 3:
+                    elif not superseded_penalized and max_auth_pub_year - eff_pub_year >= 3:
                         version_adj -= 0.05
 
             # Prefer unprefixed / English URLs over non-English localized paths on the same host
