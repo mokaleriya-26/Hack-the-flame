@@ -112,7 +112,9 @@ class FindService:
         )
 
         # P1: Deterministic cross-source comparison on top ranked candidates (zero extra HTTP fetches).
+        # Apply a modest demotion to mirrored/copied secondary URLs so originals stay ahead of copies.
         comparison_notes: dict[str, str] = {}
+        copied_urls: set[str] = set()
         if self.source_comparator is not None and len(ranked) >= 2:
             comparable = [
                 ComparableSource(
@@ -126,9 +128,15 @@ class FindService:
             ]
             report = self.source_comparator.compare(comparable)
             comparison_notes = report.notes_by_url
+            copied_urls = report.copied_urls
+
+        ordered_ranked = sorted(
+            ranked[: self.max_results],
+            key=lambda item: (1 if item.url in copied_urls else 0, -item.score),
+        )
 
         results: list[FindResult] = []
-        for item in ranked[: self.max_results]:
+        for item in ordered_ranked:
             why = item.why
             if item.url in comparison_notes:
                 why = _append_note(why, comparison_notes[item.url])

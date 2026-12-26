@@ -475,11 +475,13 @@ class CompositeSearchEngine:
         *,
         max_candidates: int = 30,
         query_param: str = "q",
+        min_candidates_before_stop: int = 5,
     ) -> None:
         self.http_client = http_client
         self.fallback_providers = list(fallback_providers or [])
         self.max_candidates = max_candidates
         self.query_param = query_param
+        self.min_candidates_before_stop = max(1, min_candidates_before_stop)
 
     @property
     def provider_signature(self) -> str:
@@ -586,10 +588,16 @@ class CompositeSearchEngine:
                 else:
                     errors.append(err)
 
-            # Stop falling back once a provider returned usable candidates.
+            # Merge fallback providers when the primary provider returns too few unique results
+            # (never discards useful candidates from the earlier provider).
             deduped = deduplicate_candidates(collected, limit=cap)
-            if deduped:
+            min_target = min(cap, self.min_candidates_before_stop)
+            if len(deduped) >= min_target:
                 return deduped
+
+        deduped = deduplicate_candidates(collected, limit=cap)
+        if deduped:
+            return deduped
 
         if not succeeded_any:
             raise ServiceError(

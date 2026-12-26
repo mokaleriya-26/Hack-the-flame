@@ -199,9 +199,11 @@ class DefaultFreshnessChecker:
         date_labels = detect_date_labels(content)
         labeled_dates = extract_labeled_dates(content)
         status_flags: list[str] = []
-        for flag in ("superseded", "suspended", "repealed", "expired", "amended"):
+        for flag in ("superseded", "suspended", "repealed", "expired", "amended", "replaced"):
             if flag in labeled_dates or any(flag in lbl for lbl in date_labels):
                 status_flags.append(flag)
+        if re.search(r"\breplaced\s+by\b", content or "", re.IGNORECASE) and "replaced" not in status_flags:
+            status_flags.append("replaced")
 
         parsed_declared = extract_iso_date(declared_date)
         parsed_modified = extract_iso_date(last_modified)
@@ -231,8 +233,12 @@ class DefaultFreshnessChecker:
             effective_date = parsed_modified
         elif future_effective_dates:
             effective_date = min(future_effective_dates)
-        else:
+        elif is_historical:
             effective_date = parsed_content
+        else:
+            # Avoid promoting an incidental body-text date (e.g., "founded in 1995")
+            # to the document's publication/effective date when no label or metadata exists.
+            effective_date = None
 
         # Check contradiction specifically between declared metadata and labeled pub/effective date.
         contradictory = False
@@ -291,10 +297,11 @@ class DefaultFreshnessChecker:
 
         doc_date = date.fromisoformat(effective_date)
         age_days = (today - doc_date).days
-        is_outdated = any(f in status_flags for f in ("superseded", "repealed", "expired"))
+        is_outdated = any(f in status_flags for f in ("superseded", "repealed", "expired", "replaced"))
 
         if age_days < 0:
-            score = 0.85 if not is_historical else 0.65
+            # Future effective announcements should stay slightly below active current rules.
+            score = 0.72 if not is_historical else 0.65
             reason = f"References future effective date {effective_date}."
         elif max_age_days is not None:
             if age_days <= max_age_days and not is_outdated:
@@ -339,7 +346,7 @@ class DefaultFreshnessChecker:
                 score = 0.40
             reason = f"Dated {effective_date}."
 
-        if any(f in status_flags for f in ("superseded", "repealed", "expired")):
+        if any(f in status_flags for f in ("superseded", "repealed", "expired", "replaced")):
             score = min(score, 0.30)
             reason = f"Marked with status ({', '.join(status_flags)}); active date {effective_date}."
         elif "suspended" in status_flags:

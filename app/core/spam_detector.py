@@ -37,6 +37,13 @@ _UNSUBSTANTIATED_HYPE_METRIC_RE = re.compile(
     r"99\.99\d*%\s+guaranteed|zero\s+latency\s+guaranteed|infinite\s+scale)\b",
     re.IGNORECASE,
 )
+_COPIED_OR_SCRAPED_RE = re.compile(
+    r"\b(copied\s+from|republished\s+(?:from|with\s+permission)|syndicated\s+from|"
+    r"originally\s+(?:published|posted)\s+(?:on|at)|auto[- ]generated\s+(?:article|summary|post)|"
+    r"homework\s+help|unlock\s+this\s+answer|view\s+the\s+full\s+answer|"
+    r"get\s+a\s+free\s+expert\s+answer)\b",
+    re.IGNORECASE,
+)
 _EXCESSIVE_PUNCT_RE = re.compile(r"[!?]{3,}")
 _SUSPICIOUS_QUERY_RE = re.compile(r"(aff(?:iliate)?_id=|click_id=|subid=|coupon=|redirect=)", re.IGNORECASE)
 
@@ -104,9 +111,16 @@ class SpamDetector:
             score += min(0.24, 0.14 * len({h.lower() for h in hype_hits}))
             signals.append("unsubstantiated_metrics")
 
-        # 4. Affiliate-heavy wording
+        # 3d. Copied, syndicated, auto-generated, or homework-wrapper cues
+        copy_hits = _COPIED_OR_SCRAPED_RE.findall(combined)
+        if copy_hits:
+            score += min(0.28, 0.16 * len({h.lower() for h in copy_hits}))
+            signals.append("copied_or_wrapper")
+
+        # 4. Affiliate-heavy wording (avoid penalizing a substantive review for a single disclosure)
         affiliate_hits = _AFFILIATE_RE.findall(combined)
-        if affiliate_hits:
+        measured_count = len(_MEASURED_EVIDENCE_RE.findall(combined))
+        if affiliate_hits and (len(affiliate_hits) >= 2 or measured_count < 2):
             score += min(0.30, 0.12 * len({h.lower() for h in affiliate_hits}))
             signals.append("affiliate_heavy")
 

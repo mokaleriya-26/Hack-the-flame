@@ -14,11 +14,27 @@ _MEASURED_DATA_RE = re.compile(
     re.IGNORECASE,
 )
 _PRIMARY_EVIDENCE_RE = re.compile(
-    r"\b(experiment|dataset|statute|opinion|ruling|"
+    r"\b(experiment|dataset|statute|opinion|ruling|judgment|holding|"
     r"rfc\s*\d+|doi\s*:|peer[- ]reviewed|official\s+documentation|release\s+notes|"
     r"specification|changelog|security\s+advisory|recall\s+notice|safety\s+notice|"
+    r"form\s+10[- ]?[kq]|annual\s+report|quarterly\s+report|sec\s+filing|press\s+release|"
+    r"standard\s+(?:iso|ieee|w3c|ietf|nist)|"
     r"court\s+of\s+appeals|supreme\s+court|reproducible|workload|hardware|"
-    r"\d+\s+F\.\s*(?:2d|3d|4th)\s+\d+|\d+\s+U\.S\.\s+\d+)\b",
+    r"\d+\s+F\.\s*(?:2d|3d|4th)\s+\d+|\d+\s+U\.S\.\s+\d+|\d+\s+S\.\s*Ct\.\s+\d+)\b",
+    re.IGNORECASE,
+)
+_SECONDARY_SUMMARY_RE = re.compile(
+    r"\b(headnote|editorial\s+summary|case\s+digest|syndicated\s+from|republished\s+from|"
+    r"originally\s+published\s+(?:on|at)|copied\s+from|homework\s+help|study\s+guide|"
+    r"unlock\s+this\s+answer|view\s+the\s+full\s+answer|ai[- ]generated\s+summary)\b",
+    re.IGNORECASE,
+)
+_FORUM_UGC_RE = re.compile(
+    r"/(?:forum|forums|thread|threads|discussions?|questions?|community|comments?)/",
+    re.IGNORECASE,
+)
+_STANDARDS_DOMAIN_RE = re.compile(
+    r"(?:^|\.)(?:rfc-editor\.org|w3\.org|ietf\.org|iso\.org|ieee\.org|nist\.gov|ecfr\.gov|sec\.gov)$",
     re.IGNORECASE,
 )
 _BUZZWORD_ONLY_RE = re.compile(r"\b(benchmark|measured|methodology|performance)\b", re.IGNORECASE)
@@ -79,7 +95,11 @@ class TrustScorer:
             reasons.append("Served over unencrypted HTTP.")
             signals += 1
 
-        if domain.endswith(".gov") or domain.endswith(".gov.uk") or ".gov." in domain:
+        if _STANDARDS_DOMAIN_RE.search(domain):
+            score += 0.16
+            reasons.append("Recognized standards or regulatory repository signal.")
+            signals += 1
+        elif domain.endswith(".gov") or domain.endswith(".gov.uk") or ".gov." in domain:
             score += 0.16
             reasons.append("Government domain signal (still requires content verification).")
             signals += 1
@@ -107,6 +127,16 @@ class TrustScorer:
         if _LOW_TRUST_PATH_RE.search(path):
             score -= 0.20
             reasons.append("URL path indicates promotional, affiliate, or sponsored content.")
+            signals += 1
+
+        if _FORUM_UGC_RE.search(path):
+            score -= 0.04
+            reasons.append("User-generated discussion or forum path; corroborate with primary sources.")
+            signals += 1
+
+        if _SECONDARY_SUMMARY_RE.search(text):
+            score -= 0.14
+            reasons.append("Appears to be a secondary summary, headnote, or syndicated/republished copy.")
             signals += 1
 
         # Evidence and quality signals: reward real measured data more than bare buzzwords.
