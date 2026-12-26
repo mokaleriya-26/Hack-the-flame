@@ -22,8 +22,8 @@ router = APIRouter(tags=["agent-search"])
     summary="Discover and rank relevant web sources (agent-search/1)",
     description=(
         "Validates an `agent-search/1` discovery request and delegates to `FindService`. "
-        "Returns up to 10 ranked HTTP(S) results (max 64 KiB). Currently returns HTTP 501 "
-        "`unsupported` until the discovery and ranking engines are connected."
+        "Returns up to 10 ranked HTTP(S) results (max 64 KiB) using BM25, role-aware expansion, "
+        "trust/authority scoring, freshness checks, and spam filtering."
     ),
 )
 async def find_sources(

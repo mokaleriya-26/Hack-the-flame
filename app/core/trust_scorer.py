@@ -9,18 +9,27 @@ from urllib.parse import urlparse
 _PRIMARY_EVIDENCE_RE = re.compile(
     r"\b(benchmark|measured|experiment|methodology|dataset|statute|opinion|ruling|"
     r"rfc\s*\d+|doi\s*:|peer[- ]reviewed|official\s+documentation|release\s+notes|"
-    r"specification|changelog|security\s+advisory|recall\s+notice|court\s+of\s+appeals|"
-    r"\d+\s*(?:ms|mb|gb|req/s|rps|qps|p95|p99))\b",
+    r"specification|changelog|security\s+advisory|recall\s+notice|safety\s+notice|"
+    r"court\s+of\s+appeals|supreme\s+court|reproducible|workload|hardware|"
+    r"i\s+(?:ran|tested|benchmarked|measured)|we\s+(?:ran|tested|benchmarked|measured)|"
+    r"\d+(?:\.\d+)?\s*(?:ms|sec|seconds?|jobs?/day|jobs?/s|ops/s|req/s|rps|qps|mb|gb|kb|p95|p99)|"
+    r"\d+\s+F\.\s*(?:2d|3d|4th)\s+\d+|\d+\s+U\.S\.\s+\d+)\b",
     re.IGNORECASE,
 )
 _LOW_TRUST_TEXT_RE = re.compile(
     r"\b(affiliate|sponsored\s+post|paid\s+partnership|top\s+\d+\s+best|best\s+\w+\s+to\s+buy|"
     r"buy\s+now|promo\s+code|coupon|discount\s+code|miracle|guaranteed\s+results|"
-    r"you\s+won'?t\s+believe|click\s+here)\b",
+    r"you\s+won'?t\s+believe|click\s+here|compared\s+by\s+experts|alternatives\s+to|"
+    r"pros\s+and\s+cons|ultimate\s+guide|which\s+is\s+better|"
+    r"best\s+[a-z0-9\s]{1,25}\s+in\s+20\d{2})\b",
     re.IGNORECASE,
 )
 _LOW_TRUST_PATH_RE = re.compile(r"/(sponsored|promo|deals?|coupons?|affiliate|advertorial)/", re.IGNORECASE)
-_DOCS_PATH_RE = re.compile(r"/(docs?|documentation|reference|spec|api|security|legal|statutes?|opinions?|papers?|research|pricing|limits)/", re.IGNORECASE)
+_DOCS_PATH_RE = re.compile(
+    r"/(docs?|documentation|reference|spec|api|security|legal|statutes?|opinions?|"
+    r"papers?|research|pricing|limits|recalls?|notices?|advisories?)/",
+    re.IGNORECASE,
+)
 _AUTHOR_OR_ORG_RE = re.compile(r"\b(by\s+[A-Z][a-z]+\s+[A-Z][a-z]+|published\s+by|author\s*:|department\s+of|university\s+of|institute)\b")
 
 

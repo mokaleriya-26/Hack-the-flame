@@ -171,7 +171,7 @@ class SafeHttpClient:
         self.resolve_dns = resolve_dns
         self._transport = transport
 
-    def _build_client(self, timeout: float) -> httpx.AsyncClient:
+    def _build_client(self, timeout: float, *, cookies: httpx.Cookies | None = None) -> httpx.AsyncClient:
         # Explicitly use certifi's CA bundle so TLS works reliably on macOS & Windows.
         ssl_context = ssl.create_default_context(cafile=certifi.where())
         return httpx.AsyncClient(
@@ -179,6 +179,7 @@ class SafeHttpClient:
             follow_redirects=False,
             verify=ssl_context,
             transport=self._transport,
+            cookies=cookies,
             headers={"User-Agent": self.user_agent},
         )
 
@@ -190,6 +191,7 @@ class SafeHttpClient:
         params: Mapping[str, str | int] | None = None,
         headers: Mapping[str, str] | None = None,
         json_body: dict[str, object] | None = None,
+        form_data: Mapping[str, str] | None = None,
         cookie: str | None = None,
         cookie_allowed_origin: str | None = None,
         timeout_seconds: float | None = None,
@@ -213,6 +215,7 @@ class SafeHttpClient:
                 req_method = method if redirect_count == 0 else "GET"
                 req_params = params if redirect_count == 0 else None
                 req_json = json_body if redirect_count == 0 else None
+                req_data = form_data if redirect_count == 0 else None
 
                 async with client.stream(
                     req_method,
@@ -220,6 +223,7 @@ class SafeHttpClient:
                     params=req_params,
                     headers=hop_headers,
                     json=req_json,
+                    data=req_data,
                 ) as response:
                     if 300 <= response.status_code < 400:
                         location = response.headers.get("location")

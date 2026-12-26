@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     max_search_candidates: int = Field(default=30, ge=1, le=100)
     max_fetch_bytes: int = Field(default=2_097_152, ge=1024, le=10_485_760)
     max_redirects: int = Field(default=5, ge=0, le=10)
+    max_pagination_pages: int = Field(default=5, ge=1, le=20)
     search_concurrency: int = Field(default=4, ge=1, le=16)
     allow_private_network_urls: bool = False
     playwright_enabled: bool = False

@@ -27,6 +27,7 @@ from app.utils.url_utils import (
     extract_domain,
     normalize_url,
     resolve_candidate_url,
+    strip_fragment,
 )
 
 logger = logging.getLogger("flame.search")
@@ -451,9 +452,9 @@ def deduplicate_candidates(candidates: list[CandidateDocument], limit: int) -> l
         if fp and item.snippet and fp in seen_fps:
             continue
 
-        item.url = resolved
-        item.canonical_url = canonical
-        item.domain = extract_domain(resolved)
+        item.url = strip_fragment(resolved)
+        item.canonical_url = normalize_url(resolved)
+        item.domain = extract_domain(item.url)
         seen_urls.add(canonical)
         if fp and item.snippet:
             seen_fps.add(fp)
@@ -548,26 +549,34 @@ class CompositeSearchEngine:
         succeeded_any = False
 
         for provider in providers:
-            # Always query with the original normalized query first.
-            items, err = await self._run_provider(provider, base_query, limit=cap, account=account)
-            if err is None:
-                succeeded_any = True
-                collected.extend(items)
-            else:
-                errors.append(err)
-
-            # For role-specific queries, run one additional role-expanded lookup when helpful
-            # and we haven't already hit the candidate cap.
-            if (
+            use_role_pass = (
                 role_query != base_query
-                and err is None
-                and len(collected) < cap
                 and provider.name != "direct_search_url"
-            ):
-                extra, _ = await self._run_provider(
-                    provider, role_query, limit=max(5, cap - len(collected)), account=account
-                )
-                collected.extend(extra)
+            )
+            if use_role_pass:
+                base_limit = max(10, (cap * 3) // 5)
+                role_limit = max(10, cap // 2)
+                # Query with the original query AND role-expanded query so role-specific
+                # authoritative pages aren't starved when the base query hits the cap.
+                items, err = await self._run_provider(provider, base_query, limit=base_limit, account=account)
+                if err is None:
+                    succeeded_any = True
+                    collected.extend(items)
+                else:
+                    errors.append(err)
+
+                if err is None:
+                    extra, _ = await self._run_provider(
+                        provider, role_query, limit=role_limit, account=account
+                    )
+                    collected.extend(extra)
+            else:
+                items, err = await self._run_provider(provider, base_query, limit=cap, account=account)
+                if err is None:
+                    succeeded_any = True
+                    collected.extend(items)
+                else:
+                    errors.append(err)
 
             # Stop falling back once a provider returned usable candidates.
             deduped = deduplicate_candidates(collected, limit=cap)

@@ -43,27 +43,27 @@ _HISTORICAL_CUES = frozenset(
 _ROLE_EXPANSION_PROFILES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (
         ("finance", "financial", "billing", "pricing", "budget", "procurement", "cfo", "accountant"),
-        ("pricing", "cost", "fee", "charge", "billing", "monthly", "usage", "overage", "plan"),
+        ("pricing", "cost", "fee", "charge", "billing", "monthly", "usage", "overage", "plan", "price", "rate", "tier"),
     ),
     (
         ("engineer", "engineering", "developer", "backend", "software", "architect", "devops", "sre"),
-        ("limits", "memory", "cpu", "runtime", "latency", "throughput", "benchmark", "architecture", "specification"),
+        ("limits", "memory", "cpu", "runtime", "latency", "throughput", "benchmark", "architecture", "specification", "quota", "timeout"),
     ),
     (
         ("security", "infosec", "appsec", "compliance", "ciso", "risk", "audit", "privacy"),
-        ("isolation", "security", "vulnerability", "sandbox", "patch", "remediation", "tenant", "compliance", "cve"),
+        ("isolation", "security", "vulnerability", "sandbox", "patch", "remediation", "tenant", "compliance", "cve", "sla"),
     ),
     (
         ("disaster", "relief", "emergency", "humanitarian", "crisis", "response"),
-        ("emergency", "disaster", "relief", "shelter", "rapid", "deployment", "distribution", "field"),
+        ("emergency", "disaster", "relief", "shelter", "rapid", "deployment", "distribution", "field", "response", "crisis", "capacity"),
     ),
     (
         ("festival", "event", "catering", "hospitality", "venue", "conference"),
-        ("event", "catering", "service", "volume", "crowd", "capacity", "permit", "outdoor"),
+        ("event", "festival", "catering", "service", "volume", "crowd", "capacity", "outdoor", "vendor", "temporary", "logistics"),
     ),
     (
         ("local official", "official", "municipality", "municipal", "city", "regulator", "inspector", "government", "public health", "community"),
-        ("regulation", "code", "safety", "health", "permit", "community", "public", "license", "inspection"),
+        ("regulation", "code", "safety", "health", "permit", "community", "public", "license", "inspection", "zoning", "compliance", "ordinance"),
     ),
     (
         ("legal", "lawyer", "attorney", "counsel", "paralegal", "court"),

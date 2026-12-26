@@ -10,7 +10,13 @@ from app.api.schemas import WarningItem
 from app.core.trust_scorer import TrustScorer
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
-_TOKEN_RE = re.compile(r"[A-Za-z0-9]{3,}")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9§]{2,}")
+_STRUCTURED_EVIDENCE_RE = re.compile(
+    r"(?:[$€£]\s?\d|\d+(?:\.\d+)?\s*(?:%|ms|mb|gb|kb|req/s|rps|jobs?/day|jobs?/s|p95|p99)|"
+    r"\b(?:lot|batch)\s+[A-Z0-9\-]+|\b\d+\s+F\.\s*(?:2d|3d|4th)\s+\d+|\b\d+\s+U\.S\.\s+\d+|"
+    r"\b(?:held\s+that|holding|concluded\s+that|effective\s+date|recalled|reason)\b)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(slots=True)
@@ -48,9 +54,9 @@ class DefaultEvidenceVerifier:
         quotes: list[str] = []
 
         if query:
-            q_tokens = {t.lower() for t in _TOKEN_RE.findall(query)}
+            q_tokens = {t.lower() for t in _TOKEN_RE.findall(query) if len(t) >= 2}
             if q_tokens:
-                scored: list[tuple[int, str]] = []
+                scored: list[tuple[float, str]] = []
                 for sentence in _SENTENCE_SPLIT_RE.split(content.strip()):
                     clean = sentence.strip()
                     if len(clean) < 15:
@@ -58,7 +64,8 @@ class DefaultEvidenceVerifier:
                     s_tokens = {t.lower() for t in _TOKEN_RE.findall(clean)}
                     overlap = len(q_tokens & s_tokens)
                     if overlap > 0:
-                        scored.append((overlap, clean[:280]))
+                        bonus = 0.75 if _STRUCTURED_EVIDENCE_RE.search(clean) else 0.0
+                        scored.append((overlap + bonus, clean[:320]))
                 scored.sort(key=lambda pair: -pair[0])
                 quotes = [text for _, text in scored[:3]]
 

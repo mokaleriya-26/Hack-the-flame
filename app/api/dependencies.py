@@ -143,6 +143,7 @@ def get_inspect_service(request: Request) -> InspectService:
         http_client=_build_safe_http(settings, settings.request_timeout_seconds),
         cache=page_cache,
         browser_manager=_build_browser_manager(settings),
+        max_pagination_pages=settings.max_pagination_pages,
     )
     return InspectService(
         fetcher=fetcher,
@@ -160,6 +161,7 @@ def get_open_service(request: Request) -> OpenService:
         http_client=_build_safe_http(settings, settings.request_timeout_seconds),
         cache=page_cache,
         browser_manager=_build_browser_manager(settings),
+        max_pagination_pages=settings.max_pagination_pages,
     )
     return OpenService(
         fetcher=fetcher,

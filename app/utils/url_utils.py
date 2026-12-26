@@ -24,6 +24,14 @@ _TRACKING_PARAM_NAMES = frozenset(
         "ref_url",
         "spm",
         "si",
+        "ved",
+        "usg",
+        "sca_esv",
+        "sxsrf",
+        "_ga",
+        "_gl",
+        "oly_anon_id",
+        "oly_enc_id",
     }
 )
 _WS_RE = re.compile(r"\s+")
@@ -49,6 +57,15 @@ def resolve_candidate_url(raw_url: str, base_url: str | None = None) -> str | No
     if not is_valid_http_url(candidate):
         return None
     return candidate
+
+
+def strip_fragment(url: str) -> str:
+    """Remove only the `#fragment` component while preserving scheme, host, path, and query."""
+    cleaned = url.strip()
+    if "#" not in cleaned:
+        return cleaned
+    parsed = urlparse(cleaned)
+    return urlunparse(parsed._replace(fragment=""))
 
 
 def extract_domain(url: str) -> str:

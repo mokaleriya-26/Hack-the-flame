@@ -13,7 +13,18 @@ _SENSITIVE_KEYS = frozenset(
         "username",
         "password",
         "cookie",
+        "set-cookie",
         "pass",
+        "secret",
+        "token",
+        "csrf",
+        "csrf_token",
+        "_csrf",
+        "csrfmiddlewaretoken",
+        "authenticity_token",
+        "session",
+        "session_id",
+        "sid",
         "authorization",
         "api_key",
         "openai_api_key",
@@ -24,7 +35,8 @@ _SENSITIVE_KEYS = frozenset(
 )
 
 _SECRET_PATTERN = re.compile(
-    r"(?i)\b(password|cookie|authorization|api[_-]?key|token|pass)\s*([:=])\s*['\"]?[^\s,'\";}]+['\"]?"
+    r"(?i)\b(password|set-cookie|cookie|authorization|api[_-]?key|csrf[_-]?token|_csrf|"
+    r"session[_-]?id|sid|secret|token|pass)\s*([:=])\s*['\"]?[^\s,'\";}]+['\"]?"
 )
 
 

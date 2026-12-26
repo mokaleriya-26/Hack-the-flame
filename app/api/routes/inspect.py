@@ -23,9 +23,8 @@ router = APIRouter(tags=["agent-search"])
     summary="List addressable sections, tables, or charts from a page (agent-search/1)",
     description=(
         "Validates an `agent-search/1` inspection request and delegates to `InspectService`. "
-        "Returns up to 200 compact slices and warnings without dumping full page text "
-        "(max 64 KiB). Currently returns HTTP 501 `unsupported` until fetching and slicing "
-        "are connected."
+        "Returns up to 200 compact, query-ranked slices and warnings without dumping full page text "
+        "(max 64 KiB)."
     ),
 )
 async def inspect_page(

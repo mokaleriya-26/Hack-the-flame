@@ -34,6 +34,7 @@ class BrowserManager(Protocol):
         url: str,
         account: AccountCredentials | None = None,
         timeout_seconds: float | None = None,
+        extra_cookie_header: str | None = None,
     ) -> BrowserRenderResult:
         """Render a dynamic webpage only when HTTP fetching is insufficient."""
         ...
@@ -74,6 +75,7 @@ class PlaywrightBrowserManager:
         url: str,
         account: AccountCredentials | None = None,
         timeout_seconds: float | None = None,
+        extra_cookie_header: str | None = None,
     ) -> BrowserRenderResult:
         safe_url = validate_public_url(url, resolve_dns=not self.allow_private, allow_private=self.allow_private)
         try:
@@ -84,15 +86,16 @@ class PlaywrightBrowserManager:
             ) from exc
 
         timeout_ms = int((timeout_seconds or self.timeout_seconds) * 1000)
+        cookie_str = extra_cookie_header or (account.cookie if account else "")
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(headless=True)
             try:
                 context = await browser.new_context(user_agent=self.user_agent)
-                if account and account.cookie and account.login_url:
+                if cookie_str and account and account.login_url:
                     if url_origin(safe_url) == url_origin(account.login_url):
                         host = urlparse(safe_url).hostname or ""
                         cookies = []
-                        for part in account.cookie.split(";"):
+                        for part in cookie_str.split(";"):
                             if "=" not in part:
                                 continue
                             name, val = part.split("=", 1)
@@ -109,6 +112,26 @@ class PlaywrightBrowserManager:
                             await context.add_cookies(cookies)
 
                 page = await context.new_page()
+
+                # Enforce SSRF guard on all browser-initiated subresource and navigation requests.
+                async def _guard_route(route) -> None:  # type: ignore[no-untyped-def]
+                    req_url = route.request.url
+                    if req_url.startswith(("data:", "blob:", "about:")):
+                        await route.continue_()
+                        return
+                    try:
+                        validate_public_url(
+                            req_url,
+                            resolve_dns=not self.allow_private,
+                            allow_private=self.allow_private,
+                        )
+                    except Exception:
+                        await route.abort("blockedbyclient")
+                        return
+                    await route.continue_()
+
+                await page.route("**/*", _guard_route)
+
                 response = await page.goto(safe_url, wait_until="networkidle", timeout=timeout_ms)
                 final_url = page.url
                 validate_public_url(

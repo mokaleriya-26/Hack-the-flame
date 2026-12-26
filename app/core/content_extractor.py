@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from bs4 import BeautifulSoup, Comment, Tag
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from app.api.schemas import (
     ExtractedContent,
@@ -19,14 +20,86 @@ from app.api.schemas import (
     WarningItem,
 )
 from app.core.freshness_checker import extract_iso_date
+from app.core.ranking_engine import BM25Scorer
 from app.core.security_filter import detect_injection_labels, is_hidden_html_style
 from app.core.webpage_fetcher import FetchedPage
 from app.utils.limits import estimate_tokens
+from app.utils.url_utils import normalize_url
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
-_TOKEN_RE = re.compile(r"[A-Za-z0-9]{2,}")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._§$-]*")
 _WS_RE = re.compile(r"\s+")
 _MAX_SLICE_ID_LEN = 200
+_MAX_SECTION_CHARS = 2400
+_MAX_TABLE_ROWS_PER_SLICE = 40
+_MAX_TABLE_CHARS_PER_SLICE = 4000
+
+_STOPWORDS = frozenset(
+    {
+        "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for",
+        "of", "with", "by", "from", "as", "is", "are", "was", "were", "be",
+        "been", "being", "have", "has", "had", "do", "does", "did", "what",
+        "which", "who", "whom", "whose", "where", "when", "why", "how", "that",
+        "this", "these", "those", "it", "its", "can", "may", "will", "should",
+        "would", "could", "about", "into", "over", "after", "before", "between",
+    }
+)
+
+_BOILERPLATE_HEADING_RE = re.compile(
+    r"\b(article\s+sources|sources|references|bibliography|further\s+reading|"
+    r"related\s+(?:articles?|posts?|topics?|links?|reading)|see\s+also|"
+    r"about\s+the\s+author|author\s+bio|share\s+this|table\s+of\s+contents|"
+    r"why\s+does\s+it\s+matter|cookie\s+(?:policy|settings)|newsletter|subscribe|"
+    r"follow\s+us|disclaimer|copyright|legal\s+notice\s+footer|more\s+from)\b",
+    re.IGNORECASE,
+)
+
+# Structured evidence detectors (query-conditioned boost only — never blind number boosting).
+_CURRENCY_RE = re.compile(r"(?:[$€£¥]\s?\d[\d,]*(?:\.\d+)?|\b\d[\d,]*(?:\.\d+)?\s*(?:usd|eur|gbp|dollars?)\b)", re.IGNORECASE)
+_PERCENT_RE = re.compile(r"\b\d+(?:\.\d+)?\s*%")
+_MEASUREMENT_RE = re.compile(
+    r"\b\d[\d,]*(?:\.\d+)?\s*(?:ms|s|sec|seconds?|min|minutes?|hours?|days?|kb|mb|gb|tb|mib|gib|"
+    r"req/s|rps|qps|ops/s|jobs?/day|jobs?/s|requests?/month|requests?/day|cpu|vcpu|ram|lb|lbs|oz|kg|g|ml)\b",
+    re.IGNORECASE,
+)
+_BENCHMARK_CUE_RE = re.compile(
+    r"\b(p50|p95|p99|latency|throughput|benchmark|measured|workload|methodology|hardware|duration|memory|cpu)\b",
+    re.IGNORECASE,
+)
+_LOT_BATCH_RE = re.compile(r"\b(?:lot|batch|sku|serial|model|code|range)\s*(?:#|no\.?|number|id)?\s*[:\-]?\s*[A-Z0-9][A-Z0-9\-/]{2,}\b", re.IGNORECASE)
+_DATE_EVIDENCE_RE = re.compile(
+    r"\b(?:\d{4}-\d{2}-\d{2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4}|"
+    r"\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{4})\b",
+    re.IGNORECASE,
+)
+_LEGAL_CITATION_RE = re.compile(
+    r"(?:\b\d+\s+F\.\s*(?:2d|3d|4th)\s+\d+\b|\b\d+\s+U\.S\.\s+\d+\b|\b\d+\s+S\.\s*Ct\.\s+\d+\b|"
+    r"§\s*\d+[a-z0-9.\-]*|\b(?:section|sec\.|art\.|article)\s+\d+[a-z0-9.\-]*\b|"
+    r"\b(?:fifth|first|fourth|sixth|eighth|fourteenth)\s+amendment\b|"
+    r"\b(?:held\s+that|we\s+hold|holding|concluded\s+that|due\s+process|affirmed|reversed|remanded)\b)",
+    re.IGNORECASE,
+)
+
+# Semantic container classification (strictly provenance labeling; wire SliceKind stays section|table|chart).
+_REVIEW_CLASS_RE = re.compile(r"(?:^|[\s_-])(?:review|reviews|customer-review|user-review|testimonial|rating)(?:$|[\s_-])", re.IGNORECASE)
+_REPLY_CLASS_RE = re.compile(r"(?:^|[\s_-])(?:reply|replies|forum-post|comment|post-body|topic-post|topic-reply|answer)(?:$|[\s_-])", re.IGNORECASE)
+_NOTICE_CLASS_RE = re.compile(r"(?:^|[\s_-])(?:recall|safety-notice|notice|advisory|bulletin|alert-notice|official-notice)(?:$|[\s_-])", re.IGNORECASE)
+
+_QUERY_QUANT_RE = re.compile(
+    r"\b(price|pricing|cost|fee|plan|paid|charge|billing|monthly|overage|limit|limits|"
+    r"memory|cpu|timeout|quota|benchmark|measured|throughput|latency|queue|jobs|performance|compare)\b",
+    re.IGNORECASE,
+)
+_QUERY_LEGAL_RE = re.compile(
+    r"\b(v\.|case|court|holding|claim|amendment|statute|opinion|ruling|decision|citation|law|section|sentence|back|support)\b",
+    re.IGNORECASE,
+)
+_QUERY_RECALL_RE = re.compile(
+    r"\b(recall|recalled|safety|notice|lot|batch|affected|manufacturer|corrective|contamination|defect)\b",
+    re.IGNORECASE,
+)
+_QUERY_DATE_RE = re.compile(r"\b(date|deadline|effective|when|amended|suspended|updated|schedule|year|month|day)\b", re.IGNORECASE)
+_QUERY_TABLE_RE = re.compile(r"\b(table|schedule|pricing|cost|limits?|benchmark|comparison|register|rate|rates|chart)\b", re.IGNORECASE)
 
 
 @dataclass(slots=True)
@@ -40,6 +113,7 @@ class ExtractedSlice:
     tokens: int
     date: str | None = None
     warnings: list[WarningItem] = field(default_factory=list)
+    provenance: str = "content"  # "content" | "notice" | "review" | "reply" | "table" | "chart"
 
 
 class ContentExtractor(Protocol):
@@ -59,50 +133,131 @@ def _slugify(text: str, fallback: str = "section") -> str:
     return (slug[:64] or fallback).strip("-")
 
 
-def _make_unique_slice_id(base: str, used: set[str], suffix_hint: str = "") -> str:
+def _make_deterministic_slice_id(
+    base: str,
+    used: set[str],
+    *,
+    canonical_url: str = "",
+    content_sig: str = "",
+) -> str:
+    """Generate a deterministic, order-independent slice ID (no `len(used)` hashes)."""
     candidate = _slugify(base, "slice")
     if candidate not in used:
         used.add(candidate)
         return candidate[:_MAX_SLICE_ID_LEN]
-    digest = hashlib.sha1(f"{base}:{suffix_hint}:{len(used)}".encode("utf-8")).hexdigest()[:6]
+    digest = hashlib.sha1(f"{canonical_url}|{base}|{content_sig[:160]}".encode("utf-8")).hexdigest()[:8]
+    attempt = f"{candidate[:180]}-{digest}"
+    if attempt not in used:
+        used.add(attempt)
+        return attempt[:_MAX_SLICE_ID_LEN]
     idx = 2
     while True:
-        attempt = f"{candidate[:180]}-{idx}" if idx <= 5 else f"{candidate[:180]}-{digest}-{idx}"
-        if attempt not in used:
-            used.add(attempt)
-            return attempt[:_MAX_SLICE_ID_LEN]
+        numbered = f"{candidate[:175]}-{digest}-{idx}"
+        if numbered not in used:
+            used.add(numbered)
+            return numbered[:_MAX_SLICE_ID_LEN]
         idx += 1
 
 
-def _table_to_markdown(table: Tag) -> tuple[str, str]:
-    """Convert an HTML `<table>` into a compact Markdown table preserving rows & columns."""
-    caption_el = table.find("caption")
-    caption = caption_el.get_text(" ", strip=True) if caption_el else ""
+def _row_cells_for_table(tr: Tag, table: Tag) -> list[str]:
+    """Return cell text strictly belonging to `table` (ignoring nested tables)."""
+    cells: list[Tag] = []
+    for child in tr.find_all(["th", "td"]):
+        if child.find_parent("table") is table:
+            cells.append(child)
+    if not cells:
+        return []
+    return [_WS_RE.sub(" ", c.get_text(" ", strip=True)).replace("|", "\\|") for c in cells]
 
-    rows: list[list[str]] = []
-    for tr in table.find_all("tr"):
-        cells = tr.find_all(["th", "td"], recursive=False)
-        if not cells:
-            cells = tr.find_all(["th", "td"])
-        if not cells:
-            continue
-        row = [_WS_RE.sub(" ", c.get_text(" ", strip=True)).replace("|", "\\|") for c in cells]
-        if any(cell for cell in row):
-            rows.append(row)
 
-    if not rows:
-        return caption, ""
+def _extract_table_chunks(table: Tag) -> tuple[str, list[tuple[str, str]]]:
+    """Convert an HTML `<table>` into Markdown chunk(s), preserving headers in every chunk."""
+    caption_el = table.find("caption", recursive=False) or table.find("caption")
+    caption = _WS_RE.sub(" ", caption_el.get_text(" ", strip=True)) if caption_el else ""
 
-    col_count = max(len(r) for r in rows)
-    padded = [r + [""] * (col_count - len(r)) for r in rows]
-    lines = ["| " + " | ".join(padded[0]) + " |"]
-    lines.append("| " + " | ".join(["---"] * col_count) + " |")
-    for row in padded[1:]:
-        lines.append("| " + " | ".join(row) + " |")
-    text = "\n".join(lines)
-    if caption:
-        text = f"{caption}\n{text}"
-    return caption, text
+    thead_rows: list[list[str]] = []
+    body_rows: list[list[str]] = []
+
+    thead = table.find("thead", recursive=False)
+    if thead is not None:
+        for tr in thead.find_all("tr"):
+            if tr.find_parent("table") is not table:
+                continue
+            row = _row_cells_for_table(tr, table)
+            if any(cell for cell in row):
+                thead_rows.append(row)
+
+    for section in table.find_all(["tbody", "tfoot"], recursive=False):
+        for tr in section.find_all("tr"):
+            if tr.find_parent("table") is not table:
+                continue
+            row = _row_cells_for_table(tr, table)
+            if any(cell for cell in row):
+                body_rows.append(row)
+
+    if not thead_rows and not body_rows:
+        for tr in table.find_all("tr"):
+            if tr.find_parent("table") is not table:
+                continue
+            row = _row_cells_for_table(tr, table)
+            if any(cell for cell in row):
+                body_rows.append(row)
+
+    all_rows = thead_rows + body_rows
+    if not all_rows:
+        return caption, []
+
+    if thead_rows:
+        header = thead_rows[0]
+        data_rows = thead_rows[1:] + body_rows
+    else:
+        header = body_rows[0]
+        data_rows = body_rows[1:]
+
+    col_count = max(len(r) for r in all_rows)
+    header_padded = header + [""] * (col_count - len(header))
+    header_line = "| " + " | ".join(header_padded) + " |"
+    sep_line = "| " + " | ".join(["---"] * col_count) + " |"
+
+    formatted_data: list[str] = []
+    for r in data_rows:
+        padded = r + [""] * (col_count - len(r))
+        formatted_data.append("| " + " | ".join(padded) + " |")
+
+    if not formatted_data:
+        md = f"{caption}\n{header_line}\n{sep_line}" if caption else f"{header_line}\n{sep_line}"
+        return caption, [("", md)]
+
+    chunks: list[tuple[str, str]] = []
+    current_lines: list[str] = []
+    current_chars = len(header_line) + len(sep_line) + 2
+    start_row = 1
+
+    for idx, row_line in enumerate(formatted_data, start=1):
+        would_exceed = (
+            current_lines
+            and (len(current_lines) >= _MAX_TABLE_ROWS_PER_SLICE or current_chars + len(row_line) > _MAX_TABLE_CHARS_PER_SLICE)
+        )
+        if would_exceed:
+            suffix = f"(Rows {start_row}-{idx - 1})"
+            body = "\n".join([header_line, sep_line] + current_lines)
+            if caption:
+                body = f"{caption}\n{body}"
+            chunks.append((suffix, body))
+            current_lines = []
+            current_chars = len(header_line) + len(sep_line) + 2
+            start_row = idx
+        current_lines.append(row_line)
+        current_chars += len(row_line) + 1
+
+    if current_lines:
+        suffix = f"(Rows {start_row}-{len(formatted_data)})" if chunks else ""
+        body = "\n".join([header_line, sep_line] + current_lines)
+        if caption:
+            body = f"{caption}\n{body}"
+        chunks.append((suffix, body))
+
+    return caption, chunks
 
 
 def _extract_chart_info(element: Tag) -> tuple[str, str] | None:
@@ -114,7 +269,6 @@ def _extract_chart_info(element: Tag) -> tuple[str, str] | None:
         figcaption = element.find("figcaption")
         if figcaption:
             title = figcaption.get_text(" ", strip=True)
-        # Skip plain figures with neither chart cues nor svg/canvas/data.
         has_chart_child = (
             element.find("canvas") is not None
             or element.find("svg") is not None
@@ -173,7 +327,6 @@ def _extract_chart_info(element: Tag) -> tuple[str, str] | None:
         title = str(element.get("id", "")).strip() or "Embedded chart canvas"
         parts.append("Interactive canvas chart detected (no static text series exposed).")
 
-    # Also inspect any non-heading text caption/summary inside a chart container.
     if element.name not in {"svg", "canvas"}:
         body_text = _WS_RE.sub(" ", element.get_text(" ", strip=True)).strip()
         if body_text and body_text != title and body_text not in " ".join(parts):
@@ -231,7 +384,6 @@ def _strip_hidden_and_boilerplate(soup: BeautifulSoup) -> tuple[bool, list[str]]
     injection_found = False
     injection_notes: list[str] = []
 
-    # 1. Inspect HTML comments for hidden prompt-injection directives, then remove comments.
     for comment in list(soup.find_all(string=lambda s: isinstance(s, Comment))):
         hits = detect_injection_labels(str(comment))
         if hits:
@@ -239,11 +391,9 @@ def _strip_hidden_and_boilerplate(soup: BeautifulSoup) -> tuple[bool, list[str]]
             injection_notes.extend(hits)
         comment.extract()
 
-    # 2. Remove scripts/styles/noscript before visible extraction (preserve ld+json already read).
     for tag in list(soup.find_all(["script", "style", "noscript"])):
         tag.decompose()
 
-    # 3. Detect & remove hidden DOM elements (common prompt-injection hiding vector).
     for tag in list(soup.find_all(True)):
         if not isinstance(tag, Tag) or tag.attrs is None:
             continue
@@ -261,13 +411,11 @@ def _strip_hidden_and_boilerplate(soup: BeautifulSoup) -> tuple[bool, list[str]]
                 injection_notes.extend(hits or ["hidden_html_text"])
             tag.decompose()
 
-    # 4. Drop non-content navigation chrome (preserve <header>/<footer> if body is otherwise tiny).
     body_text_len = len(soup.get_text(" ", strip=True))
     if body_text_len > 300:
         for tag in list(soup.find_all(["nav"])):
             tag.decompose()
         for footer in list(soup.find_all("footer")):
-            # Only drop footers without substantial primary info.
             if len(footer.get_text(" ", strip=True)) < 400:
                 footer.decompose()
 
@@ -275,22 +423,178 @@ def _strip_hidden_and_boilerplate(soup: BeautifulSoup) -> tuple[bool, list[str]]
     return injection_found, unique_notes
 
 
-def _query_relevance_score(query: str, title: str, content: str) -> float:
-    q_tokens = {t.lower() for t in _TOKEN_RE.findall(query)}
-    if not q_tokens:
+def _tag_descriptor(el: Tag) -> str:
+    cls = " ".join(el.get("class", [])) if isinstance(el.get("class"), list) else str(el.get("class", ""))
+    return f"{el.get('id', '')} {cls} {el.get('aria-label', '')} {el.get('data-type', '')}".strip()
+
+
+def _classify_container_provenance(el: Tag) -> str | None:
+    desc = _tag_descriptor(el)
+    if not desc:
+        return None
+    if _REVIEW_CLASS_RE.search(desc):
+        return "review"
+    if _REPLY_CLASS_RE.search(desc) or el.has_attr("data-post-id") or el.has_attr("data-reply-id"):
+        return "reply"
+    if _NOTICE_CLASS_RE.search(desc):
+        return "notice"
+    return None
+
+
+def _ancestor_provenance(el: Tag, stop_at: Tag) -> str:
+    node: Tag | None = el
+    while node is not None and node is not stop_at:
+        prov = _classify_container_provenance(node)
+        if prov is not None:
+            return prov
+        node = node.parent if isinstance(node.parent, Tag) else None
+    return "content"
+
+
+def _extract_dl_lines(dl: Tag) -> list[str]:
+    """Extract `<dl>` definition list pairs as `Term: Definition` lines."""
+    lines: list[str] = []
+    current_term: str | None = None
+    for child in dl.find_all(["dt", "dd"], recursive=False):
+        text = _WS_RE.sub(" ", child.get_text(" ", strip=True)).strip()
+        if not text:
+            continue
+        if child.name == "dt":
+            if current_term is not None:
+                lines.append(current_term)
+            current_term = text
+        else:
+            if current_term is not None:
+                lines.append(f"{current_term}: {text}")
+                current_term = None
+            else:
+                lines.append(text)
+    if current_term is not None:
+        lines.append(current_term)
+    return lines
+
+
+def _extract_author_and_date(el: Tag) -> tuple[str | None, str | None]:
+    author: str | None = None
+    author_el = el.select_one(
+        ".author, .username, .user, .reviewer, [rel='author'], [itemprop='author'], [data-author]"
+    )
+    if author_el is not None:
+        author = _WS_RE.sub(" ", str(author_el.get("data-author") or author_el.get_text(" ", strip=True))).strip()
+    date_val: str | None = None
+    time_el = el.find("time")
+    if time_el is not None:
+        date_val = extract_iso_date(str(time_el.get("datetime", ""))) or extract_iso_date(time_el.get_text(" ", strip=True))
+    if not date_val:
+        date_el = el.select_one(".date, .timestamp, .posted, [itemprop='datePublished']")
+        if date_el is not None:
+            date_val = extract_iso_date(date_el.get_text(" ", strip=True))
+    if not date_val:
+        date_val = extract_iso_date(el.get_text(" ", strip=True)[:400])
+    return (author or None), date_val
+
+
+def _split_lines_preserving_paragraphs(lines: list[str], max_chars: int = _MAX_SECTION_CHARS) -> list[str]:
+    """Split a long list of paragraph/line strings cleanly at boundaries (never mid-sentence)."""
+    if not lines:
+        return []
+    full = "\n".join(lines).strip()
+    if len(full) <= max_chars or len(lines) <= 1:
+        return [full] if full else []
+
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for line in lines:
+        if cur and cur_len + len(line) + 1 > max_chars:
+            chunks.append("\n".join(cur).strip())
+            cur = []
+            cur_len = 0
+        cur.append(line)
+        cur_len += len(line) + 1
+    if cur:
+        chunks.append("\n".join(cur).strip())
+    return [c for c in chunks if c]
+
+
+def _tokenize_for_outline(text: str) -> list[str]:
+    tokens: list[str] = []
+    for raw in _TOKEN_RE.findall((text or "").lower()):
+        clean = raw.strip("._-$")
+        if len(clean) < 2 or clean in _STOPWORDS:
+            continue
+        tokens.append(clean)
+    return tokens
+
+
+def _count_structured_evidence(text: str, query: str) -> float:
+    """Compute a query-conditioned boost for concrete structured evidence."""
+    bonus = 0.0
+    wants_quant = bool(_QUERY_QUANT_RE.search(query))
+    wants_legal = bool(_QUERY_LEGAL_RE.search(query))
+    wants_recall = bool(_QUERY_RECALL_RE.search(query))
+    wants_date = bool(_QUERY_DATE_RE.search(query))
+
+    currencies = len(_CURRENCY_RE.findall(text))
+    measurements = len(_MEASUREMENT_RE.findall(text))
+    benchmarks = len(_BENCHMARK_CUE_RE.findall(text))
+    percents = len(_PERCENT_RE.findall(text))
+    lots = len(_LOT_BATCH_RE.findall(text))
+    dates = len(_DATE_EVIDENCE_RE.findall(text))
+    legal_hits = len(_LEGAL_CITATION_RE.findall(text))
+
+    if wants_quant:
+        bonus += min(2.2, currencies * 0.8 + measurements * 0.65 + benchmarks * 0.5 + percents * 0.35)
+    else:
+        bonus += min(0.6, (currencies + measurements + benchmarks) * 0.15)
+
+    if wants_legal:
+        bonus += min(2.5, legal_hits * 0.85)
+    elif legal_hits:
+        bonus += min(0.4, legal_hits * 0.12)
+
+    if wants_recall:
+        bonus += min(2.5, lots * 1.1 + dates * 0.4)
+    elif lots:
+        bonus += min(0.5, lots * 0.25)
+
+    if wants_date and dates:
+        bonus += min(1.0, dates * 0.35)
+
+    return bonus
+
+
+def _phrase_overlap_bonus(query: str, title: str, content: str) -> float:
+    q_clean = _WS_RE.sub(" ", (query or "").strip().lower())
+    if len(q_clean) < 4:
         return 0.0
-    title_tokens = {t.lower() for t in _TOKEN_RE.findall(title)}
-    body_tokens = {t.lower() for t in _TOKEN_RE.findall(content[:4000])}
-    title_hits = len(q_tokens & title_tokens)
-    body_hits = len(q_tokens & body_tokens)
-    return (title_hits * 2.5) + (body_hits * 1.0)
+    q_words = [w for w in _TOKEN_RE.findall(q_clean) if w not in _STOPWORDS and len(w) >= 2]
+    title_l = title.lower()
+    body_l = content[:5000].lower()
+    bonus = 0.0
+    if len(q_clean) >= 6:
+        if q_clean in title_l:
+            bonus += 3.0
+        elif q_clean in body_l:
+            bonus += 1.8
+    # Contiguous bigrams from meaningful query terms
+    if len(q_words) >= 2:
+        bigram_hits = 0
+        for i in range(len(q_words) - 1):
+            bg = f"{q_words[i]} {q_words[i + 1]}"
+            if bg in title_l:
+                bigram_hits += 1.5
+            elif bg in body_l:
+                bigram_hits += 0.9
+        bonus += min(3.0, bigram_hits)
+    return bonus
 
 
 class StructuredContentExtractor:
     """Extracts compact, deterministic, addressable slices from HTML, PDF, and text."""
 
     def extract_all(self, page: FetchedPage) -> tuple[list[ExtractedSlice], list[WarningItem], SourceMetadata]:
-        """Parse a fetched page into all slices, page-level warnings, and metadata."""
+        """Parse a fetched page (and optional paginated pages) into slices, warnings, and metadata."""
         warnings: list[WarningItem] = [
             WarningItem(code="partial", detail=note[:300]) for note in page.notes
         ]
@@ -342,10 +646,9 @@ class StructuredContentExtractor:
             )
             return slices, warnings, meta
 
-        # Plain text / JSON / Markdown fallback
         text = page.body.decode(page.encoding or "utf-8", errors="replace").strip()
         doc_date = extract_iso_date(page.last_modified) or extract_iso_date(text[:1000])
-        slices = self._extract_plain_text(text, doc_date)
+        slices = self._extract_plain_text(text, doc_date, canonical_url=normalize_url(page.final_url))
         if not slices:
             warnings.append(WarningItem(code="other", detail="Page returned empty text content."))
         meta = SourceMetadata(
@@ -374,6 +677,7 @@ class StructuredContentExtractor:
 
         slices: list[ExtractedSlice] = []
         used_ids: set[str] = set()
+        canonical_url = normalize_url(page.final_url)
         title: str | None = None
         doc_date: str | None = extract_iso_date(page.last_modified)
 
@@ -389,7 +693,9 @@ class StructuredContentExtractor:
                     page_text = _WS_RE.sub(" ", pdf_page.get_text("text") or "").strip()
                     if not page_text:
                         continue
-                    slice_id = _make_unique_slice_id(f"page-{page_idx + 1}", used_ids)
+                    slice_id = _make_deterministic_slice_id(
+                        f"page-{page_idx + 1}", used_ids, canonical_url=canonical_url, content_sig=page_text
+                    )
                     slices.append(
                         ExtractedSlice(
                             slice_id=slice_id,
@@ -411,17 +717,19 @@ class StructuredContentExtractor:
 
         return slices, warnings, doc_date, title
 
-    def _extract_html(self, page: FetchedPage) -> tuple[list[ExtractedSlice], list[WarningItem], str | None, str | None]:
-        charset = page.encoding or "utf-8"
-        if "charset=" in (page.content_type or ""):
-            charset = page.content_type.split("charset=", 1)[1].split(";", 1)[0].strip().strip('"') or "utf-8"
-        try:
-            html = page.body.decode(charset, errors="replace")
-        except LookupError:
-            html = page.body.decode("utf-8", errors="replace")
-
+    def _parse_single_html(
+        self,
+        html: str,
+        *,
+        canonical_url: str,
+        last_modified: str | None,
+        used_ids: set[str],
+        seen_content_hashes: set[str],
+        page_label_prefix: str = "",
+        thread_title_override: str | None = None,
+    ) -> tuple[list[ExtractedSlice], list[WarningItem], str | None, str | None, bool, bool, list[str]]:
         soup = BeautifulSoup(html, "html.parser")
-        doc_date = _extract_meta_date(soup, page.last_modified)
+        doc_date = _extract_meta_date(soup, last_modified)
 
         title_el = soup.find("title")
         og_title = soup.find("meta", attrs={"property": "og:title"})
@@ -429,62 +737,89 @@ class StructuredContentExtractor:
             (title_el.get_text(" ", strip=True) if title_el else "")
             or (str(og_title.get("content", "")).strip() if og_title else "")
         ) or None
+        effective_page_title = thread_title_override or page_title
 
         warnings: list[WarningItem] = []
 
-        # Pagination detection before removing <nav>
         has_pagination = bool(
             soup.find("link", attrs={"rel": lambda v: v and "next" in ([v] if isinstance(v, str) else v)})
             or soup.find("a", attrs={"rel": lambda v: v and "next" in ([v] if isinstance(v, str) else v)})
             or soup.select_one(".pagination, [aria-label*='pagination' i], [aria-label*='pages' i]")
         )
-        if has_pagination:
-            warnings.append(
-                WarningItem(
-                    code="partial",
-                    detail="Pagination controls detected; additional pages may contain more content.",
-                )
-            )
 
         hidden_injection, injection_labels = _strip_hidden_and_boilerplate(soup)
-        if hidden_injection:
-            warnings.append(
-                WarningItem(
-                    code="injection",
-                    detail=(
-                        "Hidden HTML content or comment directives stripped ("
-                        + ", ".join(injection_labels[:4])
-                        + ")."
-                    )[:300],
-                )
-            )
 
         root = soup.find("main") or soup.find("article") or soup.find(attrs={"role": "main"}) or soup.body or soup
         slices: list[ExtractedSlice] = []
-        used_ids: set[str] = set()
 
-        # Walk top-level structured elements inside `root` in document order.
         heading_stack: list[tuple[int, str]] = []
-        current_title = page_title or "Overview"
+        current_title = effective_page_title or "Overview"
         current_id_hint = "overview"
         current_lines: list[str] = []
+        current_provenance = "content"
         extracted_element_ids: set[int] = set()
 
-        def flush_section() -> None:
-            text = "\n".join(line for line in current_lines if line).strip()
-            if not text:
+        def emit_slice(
+            *,
+            kind: SliceKind,
+            title: str,
+            id_hint: str,
+            content: str,
+            provenance: str,
+            explicit_date: str | None = None,
+        ) -> None:
+            clean = content.strip()
+            if not clean:
                 return
-            sid = _make_unique_slice_id(current_id_hint or current_title, used_ids, text[:32])
+            # Deduplicate repeated replies/blocks across paginated pages cleanly.
+            norm_hash = hashlib.sha1(_WS_RE.sub(" ", clean.lower()).encode("utf-8")).hexdigest()[:20]
+            if norm_hash in seen_content_hashes and provenance in {"reply", "review"}:
+                return
+            seen_content_hashes.add(norm_hash)
+
+            display_title = title
+            if provenance == "review" and "[user review]" not in display_title.lower() and "review" not in display_title.lower():
+                display_title = f"[User Review] {display_title}"
+            elif provenance == "notice" and "notice" not in display_title.lower() and "recall" not in display_title.lower():
+                display_title = f"[Notice] {display_title}"
+            elif provenance == "reply" and "reply" not in display_title.lower():
+                display_title = f"[Reply] {display_title}"
+
+            if page_label_prefix and page_label_prefix not in display_title:
+                display_title = f"{display_title} ({page_label_prefix})"
+
+            sid = _make_deterministic_slice_id(
+                id_hint or display_title,
+                used_ids,
+                canonical_url=canonical_url,
+                content_sig=clean,
+            )
             slices.append(
                 ExtractedSlice(
                     slice_id=sid,
-                    kind="section",
-                    title=current_title[:200],
-                    content=text,
-                    tokens=estimate_tokens(text),
-                    date=extract_iso_date(text) or doc_date,
+                    kind=kind,
+                    title=display_title[:200],
+                    content=clean,
+                    tokens=estimate_tokens(clean),
+                    date=explicit_date or extract_iso_date(clean) or doc_date,
+                    provenance=provenance,
                 )
             )
+
+        def flush_section() -> None:
+            if not current_lines:
+                return
+            chunks = _split_lines_preserving_paragraphs(current_lines, _MAX_SECTION_CHARS)
+            for idx, chunk in enumerate(chunks, start=1):
+                title = current_title if len(chunks) == 1 else f"{current_title} (Part {idx})"
+                hint = current_id_hint if len(chunks) == 1 else f"{current_id_hint}-part-{idx}"
+                emit_slice(
+                    kind="section",
+                    title=title,
+                    id_hint=hint,
+                    content=chunk,
+                    provenance=current_provenance,
+                )
 
         def is_inside_extracted(tag: Tag) -> bool:
             parent = tag.parent
@@ -510,26 +845,80 @@ class StructuredContentExtractor:
                 heading_stack.append((level, heading_text))
                 current_title = " > ".join(h for _, h in heading_stack[-3:])
                 current_id_hint = str(el.get("id", "")).strip() or heading_text
+                # Infer provenance from heading or ancestor container.
+                anc_prov = _ancestor_provenance(el, root)
+                if anc_prov != "content":
+                    current_provenance = anc_prov
+                elif _REVIEW_CLASS_RE.search(heading_text) or "customer reviews" in heading_text.lower() or "user reviews" in heading_text.lower():
+                    current_provenance = "review"
+                elif "recall notice" in heading_text.lower() or "safety notice" in heading_text.lower() or "official notice" in heading_text.lower():
+                    current_provenance = "notice"
+                else:
+                    current_provenance = "content"
                 extracted_element_ids.add(id(el))
                 continue
 
-            if el.name == "table":
-                caption, md = _table_to_markdown(el)
-                if md:
-                    extracted_element_ids.add(id(el))
-                    table_title = caption or f"{current_title} (Table)"
-                    id_hint = str(el.get("id", "")).strip() or f"table-{table_title}"
-                    sid = _make_unique_slice_id(id_hint, used_ids, md[:32])
-                    slices.append(
-                        ExtractedSlice(
-                            slice_id=sid,
-                            kind="table",
-                            title=table_title[:200],
-                            content=md,
-                            tokens=estimate_tokens(md),
-                            date=doc_date,
-                        )
+            # Dedicated semantic containers: individual forum replies & user reviews with author/date metadata.
+            if el.name in {"div", "article", "section", "li"}:
+                own_prov = _classify_container_provenance(el)
+                if own_prov in {"reply", "review"}:
+                    # Only treat leaf-ish reply/review cards (avoid swallowing an entire wrapper holding 10 replies).
+                    nested_same = el.find(
+                        lambda t: isinstance(t, Tag) and t is not el and _classify_container_provenance(t) == own_prov
                     )
+                    if nested_same is None:
+                        card_text = _WS_RE.sub(" ", el.get_text(" ", strip=True)).strip()
+                        if len(card_text) >= 10:
+                            flush_section()
+                            current_lines = []
+                            author, card_date = _extract_author_and_date(el)
+                            # Preserve structured lines inside the card (paragraphs, dl, table summary).
+                            card_lines: list[str] = []
+                            header_parts = []
+                            if author:
+                                header_parts.append(f"Author: {author}")
+                            if card_date:
+                                header_parts.append(f"Date: {card_date}")
+                            if header_parts:
+                                card_lines.append(" | ".join(header_parts))
+                            inner_blocks = el.find_all(["p", "blockquote", "pre", "li", "dd"], recursive=True)
+                            if inner_blocks:
+                                for b in inner_blocks:
+                                    btxt = _WS_RE.sub(" ", b.get_text(" ", strip=True)).strip()
+                                    if btxt:
+                                        card_lines.append(btxt)
+                            else:
+                                card_lines.append(card_text)
+                            label = "Reply" if own_prov == "reply" else "User Review"
+                            card_title = f"{current_title} — {label}" + (f" by {author}" if author else "")
+                            card_id = str(el.get("id") or el.get("data-post-id") or el.get("data-reply-id") or "").strip() or f"{own_prov}-{author or 'anon'}"
+                            emit_slice(
+                                kind="section",
+                                title=card_title,
+                                id_hint=card_id,
+                                content="\n".join(card_lines),
+                                provenance=own_prov,
+                                explicit_date=card_date,
+                            )
+                            extracted_element_ids.add(id(el))
+                            continue
+
+            if el.name == "table":
+                caption, chunks = _extract_table_chunks(el)
+                if chunks:
+                    extracted_element_ids.add(id(el))
+                    base_table_title = caption or f"{current_title} (Table)"
+                    base_id = str(el.get("id", "")).strip() or f"table-{base_table_title}"
+                    for idx, (row_suffix, md) in enumerate(chunks, start=1):
+                        t_title = f"{base_table_title} {row_suffix}".strip() if row_suffix else base_table_title
+                        t_id = base_id if len(chunks) == 1 else f"{base_id}-c{idx}"
+                        emit_slice(
+                            kind="table",
+                            title=t_title,
+                            id_hint=t_id,
+                            content=md,
+                            provenance="table",
+                        )
                 continue
 
             if (
@@ -537,7 +926,6 @@ class StructuredContentExtractor:
                 or el.has_attr("data-chart")
                 or "chart" in " ".join(el.get("class", [])).lower()
             ):
-                # Skip tiny decorative SVGs with no title/desc/text.
                 if el.name == "svg" and not (el.find("title") or el.find("desc") or el.find("text") or el.get("aria-label")):
                     continue
                 chart = _extract_chart_info(el)
@@ -545,32 +933,129 @@ class StructuredContentExtractor:
                     extracted_element_ids.add(id(el))
                     chart_title, chart_content = chart
                     id_hint = str(el.get("id", "")).strip() or f"chart-{chart_title}"
-                    sid = _make_unique_slice_id(id_hint, used_ids, chart_content[:32])
-                    slices.append(
-                        ExtractedSlice(
-                            slice_id=sid,
-                            kind="chart",
-                            title=chart_title[:200],
-                            content=chart_content,
-                            tokens=estimate_tokens(chart_content),
-                            date=doc_date,
-                        )
+                    emit_slice(
+                        kind="chart",
+                        title=chart_title,
+                        id_hint=id_hint,
+                        content=chart_content,
+                        provenance="chart",
                     )
                 continue
 
-            if el.name in {"p", "li", "blockquote", "pre"}:
+            if el.name == "dl":
+                dl_lines = _extract_dl_lines(el)
+                if dl_lines:
+                    current_lines.extend(dl_lines)
+                    extracted_element_ids.add(id(el))
+                continue
+
+            if el.name == "summary":
+                s_text = _WS_RE.sub(" ", el.get_text(" ", strip=True)).strip()
+                if s_text:
+                    current_lines.append(s_text)
+                    extracted_element_ids.add(id(el))
+                continue
+
+            if el.name in {"p", "li", "blockquote", "pre", "figcaption"}:
                 text = _WS_RE.sub(" ", el.get_text(" ", strip=True)).strip()
                 if text:
                     current_lines.append(text)
                     extracted_element_ids.add(id(el))
+                continue
+
+            # Capture direct text inside div/section/article cards not wrapped in <p>/<li>/<dl>.
+            if el.name in {"div", "section", "article", "span", "strong"}:
+                direct_text = " ".join(
+                    _WS_RE.sub(" ", str(child)).strip()
+                    for child in el.children
+                    if isinstance(child, NavigableString)
+                ).strip()
+                if len(direct_text) >= 24:
+                    current_lines.append(direct_text)
 
         flush_section()
 
-        # Fallback if HTML had visible text only inside generic <div>/<span> nodes.
+        return slices, warnings, doc_date, page_title, has_pagination, hidden_injection, injection_labels
+
+    def _extract_html(self, page: FetchedPage) -> tuple[list[ExtractedSlice], list[WarningItem], str | None, str | None]:
+        charset = page.encoding or "utf-8"
+        if "charset=" in (page.content_type or ""):
+            charset = page.content_type.split("charset=", 1)[1].split(";", 1)[0].strip().strip('"') or "utf-8"
+        try:
+            html = page.body.decode(charset, errors="replace")
+        except LookupError:
+            html = page.body.decode("utf-8", errors="replace")
+
+        canonical_url = normalize_url(page.final_url)
+        used_ids: set[str] = set()
+        seen_hashes: set[str] = set()
+
+        slices, warnings, doc_date, page_title, has_pagination, hidden_inj, inj_labels = self._parse_single_html(
+            html,
+            canonical_url=canonical_url,
+            last_modified=page.last_modified,
+            used_ids=used_ids,
+            seen_content_hashes=seen_hashes,
+        )
+
+        extra_pages: list[tuple[str, bytes]] = list(getattr(page, "extra_pages", []) or [])
+        if extra_pages:
+            for idx, (extra_url, extra_body) in enumerate(extra_pages, start=2):
+                try:
+                    extra_html = extra_body.decode(charset, errors="replace")
+                except LookupError:
+                    extra_html = extra_body.decode("utf-8", errors="replace")
+                more_slices, _, _, _, _, extra_inj, extra_labels = self._parse_single_html(
+                    extra_html,
+                    canonical_url=normalize_url(extra_url),
+                    last_modified=None,
+                    used_ids=used_ids,
+                    seen_content_hashes=seen_hashes,
+                    page_label_prefix=f"Page {idx}",
+                    thread_title_override=page_title,
+                )
+                slices.extend(more_slices)
+                if extra_inj:
+                    hidden_inj = True
+                    inj_labels.extend(extra_labels)
+
+        if getattr(page, "pagination_truncated", False):
+            warnings.append(
+                WarningItem(
+                    code="partial",
+                    detail="Pagination limit reached; additional pages may contain more content.",
+                )
+            )
+        elif has_pagination and not extra_pages:
+            warnings.append(
+                WarningItem(
+                    code="partial",
+                    detail="Pagination controls detected; additional pages may contain more content.",
+                )
+            )
+
+        if hidden_inj:
+            unique_labels = list(dict.fromkeys(inj_labels))
+            warnings.append(
+                WarningItem(
+                    code="injection",
+                    detail=(
+                        "Hidden HTML content or comment directives stripped ("
+                        + ", ".join(unique_labels[:4])
+                        + ")."
+                    )[:300],
+                )
+            )
+
+        # Fallback if HTML yielded zero slices.
         if not slices:
-            fallback_text = _WS_RE.sub(" ", root.get_text(" ", strip=True)).strip()
+            soup = BeautifulSoup(html, "html.parser")
+            _strip_hidden_and_boilerplate(soup)
+            fallback_text = _WS_RE.sub(" ", soup.get_text(" ", strip=True)).strip()
             if fallback_text:
-                sid = _make_unique_slice_id(page_title or "content", used_ids)
+                sid = _make_deterministic_slice_id(
+                    page_title or "content", used_ids, canonical_url=canonical_url, content_sig=fallback_text
+                )
                 slices.append(
                     ExtractedSlice(
                         slice_id=sid,
@@ -584,8 +1069,7 @@ class StructuredContentExtractor:
             elif not page.login_detected and not page.requires_browser:
                 warnings.append(WarningItem(code="other", detail="Page contains no extractable content."))
 
-        # Also check visible text for explicit injection directives (report once).
-        if not hidden_injection:
+        if not hidden_inj:
             combined_visible = "\n".join(s.content[:1500] for s in slices[:15])
             visible_hits = detect_injection_labels(combined_visible)
             if visible_hits:
@@ -602,7 +1086,9 @@ class StructuredContentExtractor:
 
         return slices, warnings, doc_date, page_title
 
-    def _extract_plain_text(self, text: str, doc_date: str | None) -> list[ExtractedSlice]:
+    def _extract_plain_text(
+        self, text: str, doc_date: str | None, *, canonical_url: str = ""
+    ) -> list[ExtractedSlice]:
         if not text:
             return []
         paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
@@ -619,7 +1105,9 @@ class StructuredContentExtractor:
             body = "\n\n".join(chunk).strip()
             if not body:
                 return
-            sid = _make_unique_slice_id(f"section-{chunk_idx}", used_ids)
+            sid = _make_deterministic_slice_id(
+                f"section-{chunk_idx}", used_ids, canonical_url=canonical_url, content_sig=body
+            )
             slices.append(
                 ExtractedSlice(
                     slice_id=sid,
@@ -642,21 +1130,76 @@ class StructuredContentExtractor:
         flush()
         return slices
 
-    def build_outline(self, page: FetchedPage, query: str) -> PageOutline:
-        slices, warnings, meta = self.extract_all(page)
-        ranked = sorted(
-            enumerate(slices),
-            key=lambda pair: (-_query_relevance_score(query, pair[1].title, pair[1].content), pair[0]),
-        )
-        summaries = [
+    def rank_slices(self, slices: list[ExtractedSlice], query: str) -> list[SliceSummary]:
+        """Rank extracted slices using BM25+IDF, phrases, structured evidence, and boilerplate demotion."""
+        if not slices:
+            return []
+
+        q_tokens = _tokenize_for_outline(query)
+        q_lower = (query or "").lower()
+        wants_boilerplate = any(w in q_lower for w in ("source", "sources", "reference", "references", "author", "citation"))
+        wants_table = bool(_QUERY_TABLE_RE.search(q_lower))
+        wants_recall = bool(_QUERY_RECALL_RE.search(q_lower))
+
+        corpus = [
+            _tokenize_for_outline(f"{s.title} {s.title} {s.content[:5000]}")
+            for s in slices
+        ]
+        bm25_scores = BM25Scorer().score_corpus(q_tokens, corpus) if q_tokens else [0.0] * len(slices)
+        max_bm25 = max(bm25_scores) if bm25_scores else 0.0
+
+        scored: list[tuple[tuple[float, int], ExtractedSlice]] = []
+        for idx, s in enumerate(slices):
+            raw_bm25 = bm25_scores[idx]
+            norm_bm25 = (raw_bm25 / max_bm25) * 6.0 if max_bm25 > 0 else 0.0
+            phrase_bonus = _phrase_overlap_bonus(query, s.title, s.content)
+            has_relevance = raw_bm25 > 0.0 or phrase_bonus > 0.0 or not q_tokens
+
+            # Structured numerical/legal/recall boost is gated on relevance so unrelated numbers don't dominate.
+            evidence_bonus = _count_structured_evidence(f"{s.title}\n{s.content[:5000]}", query) if has_relevance else 0.0
+
+            kind_bonus = 0.0
+            if s.kind == "table":
+                if wants_table and has_relevance:
+                    kind_bonus += 2.4
+                elif has_relevance:
+                    kind_bonus += 0.9
+            elif s.kind == "chart" and has_relevance:
+                kind_bonus += 0.8
+
+            # Provenance separation: official notices beat user reviews on recall queries.
+            provenance_adj = 0.0
+            if wants_recall:
+                if s.provenance == "notice":
+                    provenance_adj += 2.5
+                elif s.provenance == "review":
+                    provenance_adj -= 2.0
+
+            # Demote generic boilerplate headings (unless query explicitly asks for them).
+            boilerplate_pen = 0.0
+            if not wants_boilerplate and _BOILERPLATE_HEADING_RE.search(s.title):
+                boilerplate_pen = 3.5
+
+            # Gently demote tiny heading-only/stub fragments.
+            length_pen = 1.0 if len(s.content.strip()) < 25 else 0.0
+
+            total = norm_bm25 + phrase_bonus + evidence_bonus + kind_bonus + provenance_adj - boilerplate_pen - length_pen
+            scored.append(((-round(total, 6), idx), s))
+
+        scored.sort(key=lambda pair: pair[0])
+        return [
             SliceSummary(
                 slice_id=s.slice_id,
                 kind=s.kind,
                 title=s.title,
                 tokens=s.tokens,
             )
-            for _, s in ranked[:200]
+            for _, s in scored[:200]
         ]
+
+    def build_outline(self, page: FetchedPage, query: str) -> PageOutline:
+        slices, warnings, meta = self.extract_all(page)
+        summaries = self.rank_slices(slices, query)
         return PageOutline(
             url=page.url,
             slices=summaries,

@@ -39,6 +39,26 @@ _SUPERCEDE_CUE_RE = re.compile(
     r"\b(superseded|amended|repealed|suspended|effective|replaced\s+by|archived|deprecated|outdated)\b",
     re.IGNORECASE,
 )
+_LABELED_DATE_CUE_RE = re.compile(
+    r"\b(effective\s+date|takes?\s+effect|updated(?:\s+on)?|published(?:\s+on)?|"
+    r"announced(?:\s+on)?|amended(?:\s+on)?|superseded(?:\s+on|\s+by)?|"
+    r"repealed(?:\s+on)?|suspended(?:\s+on)?)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_date_labels(text: str | None) -> list[str]:
+    """Return normalized date-type labels found in `text` (effective, updated, superseded, etc.)."""
+    if not text:
+        return []
+    labels: list[str] = []
+    seen: set[str] = set()
+    for match in _LABELED_DATE_CUE_RE.findall(text):
+        norm = re.sub(r"\s+", " ", match.lower()).strip()
+        if norm not in seen:
+            seen.add(norm)
+            labels.append(norm)
+    return labels
 
 
 def _safe_date(year: int, month: int, day: int) -> date | None:

@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Protocol
 
+from urllib.parse import urlparse
+
 from app.core.freshness_checker import DefaultFreshnessChecker
 from app.core.query_processor import ProcessedQuery
 from app.core.search_engine import CandidateDocument
@@ -18,8 +20,23 @@ from app.core.trust_scorer import TrustScorer
 _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 _QUALITY_EVIDENCE_RE = re.compile(
     r"\b(benchmark|measured|table|section|official|documentation|specification|"
-    r"holding|opinion|effective|deadline|limit|pricing|isolation|recall|fix)\b",
+    r"holding|opinion|effective|deadline|limit|pricing|isolation|recall|fix|"
+    r"methodology|workload|hardware|p95|p99|throughput|latency|"
+    r"i\s+(?:ran|tested|benchmarked|measured)|we\s+(?:ran|tested|benchmarked|measured)|"
+    r"\d+(?:\.\d+)?\s*(?:ms|jobs?/day|jobs?/s|ops/s|req/s|rps|qps|mb|gb))\b",
     re.IGNORECASE,
+)
+_GENERIC_DOMAIN_TOKENS = frozenset(
+    {
+        "what", "plan", "paid", "free", "cost", "price", "pricing", "limit", "limits",
+        "security", "docs", "documentation", "guide", "best", "top", "compare",
+        "comparison", "review", "reviews", "jobs", "queue", "queues", "mobile",
+        "kitchen", "recall", "notice", "claim", "case", "court", "date", "effective",
+        "schedule", "weekend", "ferry", "forum", "reply", "replies", "thread",
+    }
+)
+_OFFICIAL_DOCS_SUBDOMAINS = frozenset(
+    {"docs", "doc", "developers", "developer", "dev", "security", "trust", "legal", "support", "help"}
 )
 
 
@@ -122,10 +139,77 @@ def _normalize_scores(raw_scores: list[float], *, compress: bool = False) -> lis
     return [round(score / max_score, 4) for score in raw_scores]
 
 
+def _simple_stem(word: str) -> str:
+    w = word.lower().strip("._+-")
+    if len(w) <= 3:
+        return w
+    for suffix in ("tions", "tion", "ments", "ment", "ies", "ing", "ers", "es", "ed", "s"):
+        if w.endswith(suffix) and len(w) - len(suffix) >= 3:
+            base = w[: -len(suffix)]
+            return base + "y" if suffix == "ies" else base
+    return w
+
+
+def _url_path_tokens_text(url: str) -> str:
+    parsed = urlparse(url)
+    path = re.sub(r"[^A-Za-z0-9]+", " ", parsed.path or "")
+    return path.strip()
+
+
+def _official_domain_match_boost(processed: ProcessedQuery, candidate: CandidateDocument) -> float:
+    """Boost official/primary product domains when the query names an entity/brand.
+
+    Only applied when the candidate already matches the base query (never blindly
+    promotes an irrelevant official page).
+    """
+    parsed = urlparse(candidate.url)
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if hostname.startswith("www."):
+        hostname = hostname[4:]
+    labels = [lbl for lbl in hostname.split(".") if lbl]
+    if len(labels) < 2:
+        return 0.0
+
+    # Candidate registrable-ish label (handles standard .com/.org/.io and .co.uk/.gov.uk patterns).
+    if len(labels) >= 3 and labels[-2] in {"co", "gov", "ac", "org", "edu", "net"} and len(labels[-1]) == 2:
+        primary_label = labels[-3]
+        subdomains = set(labels[:-3])
+    else:
+        primary_label = labels[-2]
+        subdomains = set(labels[:-2])
+
+    query_brand_tokens = {
+        tok.lower()
+        for tok in processed.query_terms
+        if len(tok) >= 4 and tok.lower() not in _GENERIC_DOMAIN_TOKENS and not tok.isdigit()
+    }
+    for entity in processed.entities:
+        for tok in _tokenize(entity):
+            if len(tok) >= 4 and tok not in _GENERIC_DOMAIN_TOKENS and not tok.isdigit():
+                query_brand_tokens.add(tok)
+
+    if not query_brand_tokens:
+        return 0.0
+
+    if primary_label in query_brand_tokens:
+        if subdomains & _OFFICIAL_DOCS_SUBDOMAINS:
+            return 0.16
+        return 0.10
+    return 0.0
+
+
 def _role_relevance_score(expanded_terms: list[str], doc_text_lower: str) -> tuple[float, list[str]]:
     if not expanded_terms:
         return 0.0, []
-    matched = [term for term in expanded_terms if re.search(rf"\b{re.escape(term.lower())}\b", doc_text_lower)]
+    doc_tokens = _tokenize(doc_text_lower)
+    doc_token_set = set(doc_tokens)
+    doc_stems = {_simple_stem(tok) for tok in doc_tokens}
+
+    matched: list[str] = []
+    for term in expanded_terms:
+        t = term.lower()
+        if t in doc_token_set or _simple_stem(t) in doc_stems or re.search(rf"\b{re.escape(t)}\b", doc_text_lower):
+            matched.append(term)
     # Smoothly saturate so matching 3+ distinct role terms reaches ~1.0.
     score = min(1.0, len(matched) / min(3, len(expanded_terms)))
     return round(score, 4), matched[:3]
@@ -164,7 +248,8 @@ def _content_quality_score(candidate: CandidateDocument) -> float:
     else:
         length_score = 0.20
 
-    evidence_bonus = 0.15 if _QUALITY_EVIDENCE_RE.search(text) else 0.0
+    evidence_hits = len({m.lower() for m in _QUALITY_EVIDENCE_RE.findall(text)})
+    evidence_bonus = min(0.25, 0.08 * evidence_hits) if evidence_hits else 0.0
     return round(min(1.0, length_score + evidence_bonus), 4)
 
 
@@ -174,6 +259,7 @@ def _build_explanation(
     phrase_score: float,
     role: str | None,
     role_matches: list[str],
+    official_domain_boost: float,
     trust_reasons: list[str],
     freshness_reason: str,
     is_outdated: bool,
@@ -191,6 +277,11 @@ def _build_explanation(
         parts.append(f"Partial lexical match to query terms in {source_label}.")
     else:
         parts.append(f"Limited lexical overlap in {source_label}.")
+
+    if official_domain_boost >= 0.16:
+        parts.append("Matches entity official documentation domain.")
+    elif official_domain_boost > 0.0:
+        parts.append("Matches entity primary domain.")
 
     if role and role_matches:
         parts.append(f"Aligns with {role} focus ({', '.join(role_matches)}).")
@@ -236,8 +327,11 @@ class BM25RankingEngine:
         if not candidates:
             return []
 
-        # Weight titles higher by repeating title tokens twice in the indexed doc bag.
-        title_docs = [_tokenize(f"{c.title} {c.title} {c.snippet} {c.body_text or ''}") for c in candidates]
+        # Weight titles higher by repeating title tokens twice and include URL path terms.
+        title_docs = [
+            _tokenize(f"{c.title} {c.title} {_url_path_tokens_text(c.url)} {c.snippet} {c.body_text or ''}")
+            for c in candidates
+        ]
         query_terms = processed_query.query_terms or _tokenize(processed_query.normalized_query)
 
         raw_bm25 = self.bm25.score_corpus(query_terms, title_docs)
@@ -255,18 +349,31 @@ class BM25RankingEngine:
         ranked_items: list[tuple[tuple[float, float, str], RankedDocument]] = []
 
         for idx, candidate in enumerate(candidates):
+            path_text = _url_path_tokens_text(candidate.url)
             doc_text = f"{candidate.title} {candidate.snippet} {candidate.body_text or ''}"
+            role_text_lower = f"{candidate.title} {path_text} {candidate.snippet} {candidate.body_text or ''}".lower()
             doc_text_lower = doc_text.lower()
 
             bm25_score = norm_bm25[idx]
             has_query_match = raw_bm25[idx] > 0.0
             if processed_query.expanded_terms and has_query_match:
-                role_cov, role_matches = _role_relevance_score(processed_query.expanded_terms, doc_text_lower)
-                role_score = round(0.5 * role_cov + 0.5 * norm_role_bm25[idx], 4)
+                role_cov, role_matches = _role_relevance_score(processed_query.expanded_terms, role_text_lower)
+                role_score = round(0.55 * role_cov + 0.45 * norm_role_bm25[idx], 4)
             else:
                 role_score, role_matches = 0.0, []
             phrase_score = _phrase_match_score(processed_query, doc_text_lower)
             quality_score = _content_quality_score(candidate)
+            official_boost = 0.0
+            if has_query_match:
+                base_official = _official_domain_match_boost(processed_query, candidate)
+                if base_official > 0.0:
+                    # Do not blindly boost unrelated pages on an official domain (e.g. a press release
+                    # that only mentions the brand name). Require substantive query relevance and, when
+                    # a role is specified, at least some role match for the full docs-subdomain bonus.
+                    if bm25_score >= 0.45 and (not processed_query.expanded_terms or role_score > 0.0):
+                        official_boost = base_official
+                    elif bm25_score >= 0.65:
+                        official_boost = round(base_official * 0.4, 4)
 
             trust = self.trust_scorer.score(
                 url=candidate.url,
@@ -290,13 +397,19 @@ class BM25RankingEngine:
                 body_text=candidate.body_text,
             )
 
+            # When a role is explicitly supplied, shift a modest share toward role specificity
+            # while keeping BM25 gating so irrelevant docs can never win.
+            eff_w_rel = w.relevance * 0.85 if processed_query.expanded_terms else w.relevance
+            eff_w_role = w.role * 1.25 if processed_query.expanded_terms else w.role
+
             final_score = (
-                w.relevance * bm25_score
-                + w.role * role_score
+                eff_w_rel * bm25_score
+                + eff_w_role * role_score
                 + w.trust * trust.score
                 + w.freshness * freshness.freshness_score
                 + w.quality * quality_score
                 + w.phrase * phrase_score
+                + official_boost
                 - w.spam_penalty * spam.spam_score
             )
             final_score = round(final_score, 6)
@@ -306,6 +419,7 @@ class BM25RankingEngine:
                 phrase_score=phrase_score,
                 role=processed_query.role,
                 role_matches=role_matches,
+                official_domain_boost=official_boost,
                 trust_reasons=trust.reasons,
                 freshness_reason=freshness.reason,
                 is_outdated=freshness.is_outdated,
@@ -327,6 +441,7 @@ class BM25RankingEngine:
                     "freshness": freshness.freshness_score,
                     "quality": quality_score,
                     "phrase": phrase_score,
+                    "official_domain": official_boost,
                     "spam": spam.spam_score,
                 },
             )

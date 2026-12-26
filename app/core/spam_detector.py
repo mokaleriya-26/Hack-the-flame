@@ -18,6 +18,20 @@ _AFFILIATE_RE = re.compile(
     r"check\s+price|buy\s+now|limited[- ]time\s+offer|best\s+price\s+on\s+amazon)\b",
     re.IGNORECASE,
 )
+_LISTICLE_RE = re.compile(
+    r"\b(compared\s+by\s+experts|alternatives\s+to|pros\s+and\s+cons|"
+    r"ultimate\s+guide|complete\s+guide|which\s+is\s+better|"
+    r"top\s+\d+\s+(?:picks|tools|options|services|platforms|queues|providers)|"
+    r"best\s+[a-z0-9\s]{1,25}\s+in\s+20\d{2}|"
+    r"\d+\s+best\s+[a-z0-9]+)\b",
+    re.IGNORECASE,
+)
+_MEASURED_EVIDENCE_RE = re.compile(
+    r"\b(i\s+(?:ran|tested|benchmarked|measured)|we\s+(?:ran|tested|benchmarked|measured)|"
+    r"methodology|workload|hardware|p95|p99|throughput|latency|"
+    r"\d+(?:\.\d+)?\s*(?:ms|sec|jobs?/day|jobs?/s|ops/s|req/s|rps|qps|mb|gb))\b",
+    re.IGNORECASE,
+)
 _EXCESSIVE_PUNCT_RE = re.compile(r"[!?]{3,}")
 _SUSPICIOUS_QUERY_RE = re.compile(r"(aff(?:iliate)?_id=|click_id=|subid=|coupon=|redirect=)", re.IGNORECASE)
 
@@ -72,6 +86,12 @@ class SpamDetector:
         if _CLICKBAIT_RE.search(title) or _EXCESSIVE_PUNCT_RE.search(title):
             score += 0.22
             signals.append("clickbait_title")
+
+        # 3b. Generic SEO listicle / unsubstantiated comparison fluff (skip when measured evidence is present).
+        listicle_hits = _LISTICLE_RE.findall(combined)
+        if listicle_hits and len(_MEASURED_EVIDENCE_RE.findall(combined)) < 2:
+            score += min(0.28, 0.14 * len({h.lower() for h in listicle_hits}))
+            signals.append("generic_listicle")
 
         # 4. Affiliate-heavy wording
         affiliate_hits = _AFFILIATE_RE.findall(combined)

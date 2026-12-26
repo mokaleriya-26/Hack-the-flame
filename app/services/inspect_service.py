@@ -48,7 +48,7 @@ class InspectService:
 
         page = await self.fetcher.fetch(url=request.url, account=request.account)
 
-        # Populate exact slice cache on unauthenticated inspections so `/open` is instant & consistent.
+        # Extract once and reuse for both slice caching and query-ranked outline generation.
         if isinstance(self.extractor, StructuredContentExtractor):
             all_slices, page_warnings, meta = self.extractor.extract_all(page)
             if self.page_cache is not None and self.page_cache.enabled and request.account is None and not page.login_detected:
@@ -68,12 +68,12 @@ class InspectService:
                         for s in all_slices
                     ],
                 )
-            outline = self.extractor.build_outline(page=page, query=request.query)
+            slices = self.extractor.rank_slices(all_slices, request.query)[: self.max_slices]
+            warnings = list(page_warnings)
         else:
             outline = self.extractor.build_outline(page=page, query=request.query)
-
-        slices: list[SliceSummary] = list(outline.slices[: self.max_slices])
-        warnings = list(outline.warnings)
+            slices = list(outline.slices[: self.max_slices])
+            warnings = list(outline.warnings)
 
         if self.security_filter is not None and slices:
             titles_text = "\n".join(item.title for item in slices)

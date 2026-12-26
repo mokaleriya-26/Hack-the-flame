@@ -24,8 +24,7 @@ router = APIRouter(tags=["agent-search"])
     summary="Return the content of a requested slice (agent-search/1)",
     description=(
         "Validates an `agent-search/1` slice-retrieval request and delegates to `OpenService`. "
-        "Returns only the requested slice content, date metadata, and warnings (max 256 KiB). "
-        "Currently returns HTTP 501 `unsupported` until extraction is connected."
+        "Returns only the requested slice content, date metadata, and warnings (max 256 KiB)."
     ),
 )
 async def open_slice(

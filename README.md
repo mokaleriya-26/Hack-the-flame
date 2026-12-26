@@ -9,14 +9,14 @@ A single cross-platform Python backend (**Windows 10/11** and **macOS Apple Sili
 
 ---
 
-## Current Implementation Status (Phase 4 — Full API Pipeline)
+## Current Implementation Status (Phase 6 — Hardened Full Pipeline)
 
 | Component | Status |
 | --- | --- |
-| `GET /`, `GET /health`, `GET /docs`, `GET /openapi.json` | **Real** |
-| `POST /find` (query processor, `source.search_url`, BM25/role/trust/freshness/spam, SQLite cache) | **Real** (needs `source.search_url` or provider key in `.env`) |
-| `POST /inspect` (SSRF-safe fetch, login/JS/pagination/injection detection, headings/tables/charts/optional PDF) | **Real** (verified live on `https://example.com`) |
-| `POST /open` (exact slice retrieval, cache-first consistency, 256 KiB cap, evidence/freshness/security checks) | **Real** (verified live on `https://example.com`) |
+| `GET /`, `GET /health`, `GET /docs`, `GET /openapi.json` | **Ready** |
+| `POST /find` (query processor, fragment stripping, `source.search_url`, Tavily/Brave/generic JSON fallback, balanced role discovery, BM25 + entity-domain + role + trust + freshness + spam, SQLite cache) | **Ready** (needs `source.search_url` or provider key in `.env`) |
+| `POST /inspect` (SSRF-safe fetch, CSRF-aware origin-scoped form login, login-wall/JS/pagination/injection detection, bounded pagination following, BM25+IDF+evidence outline ranking, tables/charts/dl/reviews/replies/notices/optional PDF) | **Ready** |
+| `POST /open` (exact slice retrieval, cache-first consistency, 256 KiB cap, evidence/freshness/security checks) | **Ready** |
 
 ---
 
@@ -43,8 +43,9 @@ POST /find
 
 - Python 3.11+ (CPU-only, no Docker, no Redis, no GPU, no mandatory LLM key)
 - FastAPI, Uvicorn, Pydantic v2, Pydantic Settings, `python-dotenv`
-- HTTPX, BeautifulSoup4 (`html.parser`), stdlib `sqlite3`
-- Pytest (64 deterministic offline tests)
+- HTTPX, `certifi`, BeautifulSoup4 (`html.parser`), stdlib `sqlite3`
+- Optional extras: `pymupdf` (PDFs), `lxml` (faster HTML parsing), `playwright` (JS-only SPAs)
+- Pytest (offline deterministic unit, integration, and Phase 6 regression tests)
 
 ---
 
@@ -128,7 +129,7 @@ When neither `source.search_url` nor a fallback provider is configured, `/find` 
 
 ## Known Limitations
 
-- No live search API key is set in `.env` right now; live external search requires either `source.search_url` or a configured fallback provider.
-- `POST /inspect` and `POST /open` remain Phase 2 placeholders (`501`) until Phase 4.
-- Ranking scores snippets/metadata until Phase 4 fetches full page content.
-- Windows 10/11 and Intel macOS have **not** yet been tested on real hardware (macOS `arm64` verified).
+- Live web search without `source.search_url` requires a configured fallback provider in `.env` (`SEARCH_PROVIDER_URL`, `BRAVE_SEARCH_API_KEY`, or `TAVILY_API_KEY`).
+- Optional JS rendering (`PLAYWRIGHT_ENABLED=true`) and PDF extraction require installing `playwright` / `pymupdf` separately.
+- Multi-page pagination is intentionally capped (`MAX_PAGINATION_PAGES=5`) and strictly restricted to the same origin.
+- See `PHASE_6_IMPLEMENTATION_REPORT.md` for current Windows / macOS verification status and remaining limitations.
