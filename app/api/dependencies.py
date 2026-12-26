@@ -129,6 +129,9 @@ def get_find_service(request: Request) -> FindService:
         secondary_min_quality_ratio=settings.secondary_search_min_quality_ratio,
         enable_role_secondary_search=settings.role_secondary_search_enabled,
         comparison_mode=settings.exa_comparison_enabled,
+        multihop_enabled=settings.multihop_enabled,
+        multihop_max_subqueries=settings.multihop_max_subqueries,
+        multihop_time_budget_seconds=settings.multihop_time_budget_seconds,
     )
     weights = RankingWeights(
         relevance=settings.rank_weight_relevance,

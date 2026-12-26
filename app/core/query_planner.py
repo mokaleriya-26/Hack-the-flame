@@ -1,0 +1,271 @@
+"""Lightweight deterministic query planner for multi-hop retrieval (zero paid LLM)."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from app.core.query_processor import ProcessedQuery
+
+_WS_RE = re.compile(r"\s+")
+_COMPARE_SPLIT_RE = re.compile(
+    r"\b(?:compare|comparison\s+of|difference\s+between|differences\s+between)\s+(.+?)\s+(?:and|vs\.?|versus|to|with)\s+(.+)",
+    re.IGNORECASE,
+)
+_VS_SPLIT_RE = re.compile(r"\s+(?:vs\.?|versus)\s+", re.IGNORECASE)
+_AND_CLAUSE_RE = re.compile(r"\s+(?:and\s+also|as\s+well\s+as|along\s+with|while\s+also|combined\s+with|;\s*|and)\s+", re.IGNORECASE)
+_MULTI_Q_SPLIT_RE = re.compile(r"\?\s+")
+
+_IDENTIFIER_RE = re.compile(
+    r"(?:\bCVE-\d{4}-\d{4,}\b|"
+    r"\bRFC\s*-?\s*\d{3,5}\b|"
+    r"\bISO\s*-?\s*\d{3,6}(?:-\d+)?\b|"
+    r"\bIEEE\s*\d{3,5}(?:\.\d+)?\b|"
+    r"\bForm\s+10[- ]?[KQ]\b|"
+    r"\bPEP\s*-?\s*\d{1,4}\b|"
+    r"\b(?:lot|batch|model)\s+[A-Z0-9][A-Z0-9\-/]{2,}\b|"
+    r"\bv\d+(?:\.\d+){0,3}\b|"
+    r"§\s*\d+(?:\.\d+)*|"
+    r"\b\d+\s+(?:F\.(?:2d|3d|4th|Supp\.(?:\s*(?:2d|3d))?)|U\.S\.|S\.\s*Ct\.)\s+\d+\b)",
+    re.IGNORECASE,
+)
+_LEGAL_CASE_RE = re.compile(r"\b([A-Z][A-Za-z'’-]+(?:\s+[A-Z][A-Za-z'’-]+){0,2}\s+v\.\s+[A-Z][A-Za-z'’-]+(?:\s+[A-Z][A-Za-z'’-]+){0,2})\b")
+_STOPWORDS = frozenset(
+    {
+        "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for",
+        "of", "with", "by", "from", "as", "is", "are", "was", "were", "be",
+        "been", "being", "have", "has", "had", "do", "does", "did", "what",
+        "which", "who", "whom", "whose", "where", "when", "why", "how", "that",
+        "this", "these", "those", "it", "its", "both", "also", "compare",
+        "comparison", "between", "difference", "differences", "versus", "vs",
+    }
+)
+_LEAD_QUESTION_RE = re.compile(
+    r"^(?:what|when|where|who|which|how|why|does|do|did|is|are|was|were|can|could|compare|list|explain|find)\s+",
+    re.IGNORECASE,
+)
+
+
+@dataclass(slots=True)
+class SubQuery:
+    """Focused, bounded subquery generated only when multi-hop gaps are detected."""
+
+    query: str
+    focus_terms: list[str] = field(default_factory=list)
+    identifiers: list[str] = field(default_factory=list)
+    reason: str = "clause"
+
+
+@dataclass(slots=True)
+class QueryPlan:
+    """Deterministic plan preserving the exact primary query and optional subqueries."""
+
+    primary_query: str
+    is_multi_hop: bool
+    subqueries: list[SubQuery] = field(default_factory=list)
+    identifiers: list[str] = field(default_factory=list)
+    entities: list[str] = field(default_factory=list)
+    dates: list[str] = field(default_factory=list)
+    reason: str = "single_hop"
+
+
+def _clean_text(text: str) -> str:
+    return _WS_RE.sub(" ", (text or "").strip()).strip(" ,;.")
+
+
+def _extract_identifiers(text: str) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for match in _IDENTIFIER_RE.findall(text or ""):
+        norm = _clean_text(match)
+        key = norm.lower()
+        if norm and key not in seen:
+            seen.add(key)
+            out.append(norm)
+    for case_name in _LEGAL_CASE_RE.findall(text or ""):
+        norm = _clean_text(case_name)
+        key = norm.lower()
+        if norm and key not in seen:
+            seen.add(key)
+            out.append(norm)
+    return out
+
+
+def _meaningful_tokens(text: str) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9._+-]*", (text or "").lower()):
+        t = tok.strip("._+-")
+        if len(t) < 2 or t in _STOPWORDS:
+            continue
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def _shared_tail_topic(clause_a: str, clause_b: str) -> str:
+    """Recover a trailing shared predicate like 'affected versions' or 'latency' if clause A lacks it."""
+    toks_a = set(_meaningful_tokens(clause_a))
+    toks_b = clause_b.strip().split()
+    tail_words: list[str] = []
+    for word in reversed(toks_b):
+        cleaned = word.strip("?,.;:()").lower()
+        if _IDENTIFIER_RE.fullmatch(word.strip("?,.;:()")) or word[:1].isupper() and len(tail_words) >= 1:
+            break
+        if cleaned in _STOPWORDS or cleaned.isdigit():
+            if tail_words:
+                break
+            continue
+        if cleaned in toks_a:
+            break
+        tail_words.append(word.strip("?,.;:"))
+        if len(tail_words) >= 3:
+            break
+    return " ".join(reversed(tail_words))
+
+
+def _make_subquery(raw_text: str, *, reason: str, shared_context: str = "") -> SubQuery | None:
+    cleaned = _LEAD_QUESTION_RE.sub("", _clean_text(raw_text)).strip(" ?")
+    if shared_context and shared_context.lower() not in cleaned.lower():
+        cleaned = f"{cleaned} {shared_context}".strip()
+    focus = _meaningful_tokens(cleaned)
+    if len(focus) < 2:
+        return None
+    idents = _extract_identifiers(cleaned)
+    return SubQuery(query=cleaned[:180], focus_terms=focus[:10], identifiers=idents, reason=reason)
+
+
+class LightweightQueryPlanner:
+    """Plans zero-cost deterministic subqueries only when a question needs multiple facts/sources."""
+
+    def __init__(self, max_subqueries: int = 2) -> None:
+        self.max_subqueries = max(0, min(max_subqueries, 3))
+
+    def plan(self, processed_query: ProcessedQuery) -> QueryPlan:
+        primary = _clean_text(processed_query.normalized_query)
+        identifiers = _extract_identifiers(primary)
+        entities = list(processed_query.entities)
+        dates = list(processed_query.dates_mentioned)
+
+        if not primary or self.max_subqueries == 0:
+            return QueryPlan(
+                primary_query=primary,
+                is_multi_hop=False,
+                identifiers=identifiers,
+                entities=entities,
+                dates=dates,
+            )
+
+        subqueries: list[SubQuery] = []
+        reason = "single_hop"
+
+        # 1. Explicit comparison queries ("Compare X and Y", "difference between X and Y", "X vs Y").
+        cmp_match = _COMPARE_SPLIT_RE.match(primary)
+        if cmp_match:
+            left = _clean_text(cmp_match.group(1))
+            right = _clean_text(cmp_match.group(2))
+            if left and right:
+                tail = _shared_tail_topic(left, right)
+                sq_left = _make_subquery(left, reason="comparison_subject", shared_context=tail)
+                sq_right = _make_subquery(right, reason="comparison_subject")
+                for sq in (sq_left, sq_right):
+                    if sq and sq.query.lower() != primary.lower():
+                        subqueries.append(sq)
+                reason = "comparison"
+
+        # 2. Inline "X vs Y" (when not already matched by Compare ...).
+        if not subqueries and _VS_SPLIT_RE.search(primary):
+            parts = [p.strip() for p in _VS_SPLIT_RE.split(primary) if p.strip()]
+            if len(parts) >= 2:
+                tail = _shared_tail_topic(parts[0], parts[1])
+                for part in parts[: self.max_subqueries]:
+                    sq = _make_subquery(part, reason="versus_subject", shared_context=tail if part is parts[0] else "")
+                    if sq and sq.query.lower() != primary.lower():
+                        subqueries.append(sq)
+                reason = "comparison"
+
+        # 3. Multiple explicit questions separated by "?".
+        if not subqueries and primary.count("?") >= 2:
+            parts = [p.strip() for p in _MULTI_Q_SPLIT_RE.split(primary) if p.strip(" ?")]
+            for part in parts[: self.max_subqueries]:
+                sq = _make_subquery(part, reason="multi_question")
+                if sq and sq.query.lower() != primary.lower():
+                    subqueries.append(sq)
+            if len(subqueries) >= 2:
+                reason = "multi_question"
+            else:
+                subqueries.clear()
+
+        # 4. Multiple distinct formal identifiers (e.g., two CVEs, two RFCs, two legal cases).
+        if not subqueries and len(identifiers) >= 2:
+            # Extract shared non-identifier predicate terms so each subquery stays anchored.
+            stripped = primary
+            for ident in identifiers:
+                stripped = re.sub(re.escape(ident), " ", stripped, flags=re.IGNORECASE)
+            shared_terms = [t for t in _meaningful_tokens(stripped) if t not in {"both", "between", "relationship", "status"}][:4]
+            shared_ctx = " ".join(shared_terms)
+            for ident in identifiers[: self.max_subqueries]:
+                sq = _make_subquery(ident, reason="multi_identifier", shared_context=shared_ctx)
+                if sq and sq.query.lower() != primary.lower():
+                    subqueries.append(sq)
+            if len(subqueries) >= 2:
+                reason = "multi_identifier"
+            else:
+                subqueries.clear()
+
+        # 5. Chained multi-fact clauses separated by semicolon / "as well as" / "and" with >= 2 entities or >= 7 words.
+        if not subqueries and (";" in primary or len(_meaningful_tokens(primary)) >= 6):
+            has_conj = bool(re.search(r"(?:;|\bas\s+well\s+as\b|\balong\s+with\b|\bwhile\s+also\b|\band\s+also\b|\band\s+(?:what|when|how|which|who)\b)", primary, re.IGNORECASE))
+            if has_conj or len(entities) >= 2:
+                parts = [p.strip() for p in _AND_CLAUSE_RE.split(primary) if p.strip()]
+                if len(parts) >= 2:
+                    candidate_sqs: list[SubQuery] = []
+                    for part in parts:
+                        sq = _make_subquery(part, reason="multi_fact_clause")
+                        if sq and sq.query.lower() != primary.lower():
+                            candidate_sqs.append(sq)
+                    if len(candidate_sqs) >= 2:
+                        subqueries = candidate_sqs[: self.max_subqueries]
+                        reason = "multi_fact_clause"
+
+        # Deduplicate subqueries preserving order and enforce hard cap.
+        deduped_sqs: list[SubQuery] = []
+        seen_q: set[str] = set()
+        for sq in subqueries:
+            key = sq.query.lower()
+            if key in seen_q or key == primary.lower():
+                continue
+            seen_q.add(key)
+            deduped_sqs.append(sq)
+            if len(deduped_sqs) >= self.max_subqueries:
+                break
+
+        is_multi = len(deduped_sqs) >= 2
+        return QueryPlan(
+            primary_query=primary,
+            is_multi_hop=is_multi,
+            subqueries=deduped_sqs if is_multi else [],
+            identifiers=identifiers,
+            entities=entities,
+            dates=dates,
+            reason=reason if is_multi else "single_hop",
+        )
+
+
+def is_subquery_covered(subquery: SubQuery, candidates: list) -> bool:
+    """Return True when at least one candidate clearly covers the subquery's entities/identifiers and terms."""
+    if not candidates:
+        return False
+    ident_lowers = [i.lower() for i in subquery.identifiers]
+    focus = [t.lower() for t in subquery.focus_terms]
+    for cand in candidates:
+        hay = f"{getattr(cand, 'title', '')} {getattr(cand, 'url', '')} {getattr(cand, 'snippet', '')}".lower()
+        if ident_lowers and not all(ident in hay or re.sub(r"[\s-]+", "", ident) in re.sub(r"[\s-]+", "", hay) for ident in ident_lowers):
+            continue
+        if not focus:
+            return True
+        matched = sum(1 for t in focus if t in hay)
+        if matched / len(focus) >= 0.60:
+            return True
+    return False

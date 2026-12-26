@@ -120,22 +120,27 @@ class SourceComparator:
 
         token_sets = [_tokens(f"{s.title} {s.text}") for s in unique_sources]
         fps = [content_fingerprint(s.title, s.text) for s in unique_sources]
+        body_fps = [content_fingerprint("", s.text) for s in unique_sources]
         facts = [_extract_facts(s) for s in unique_sources]
         domains = [extract_domain(s.url) for s in unique_sources]
 
         # 1. Detect mirrored/copied content (NEVER counted as independent confirmation).
+        # Also match exact body fingerprint (includes numbers/dates/units) so relabeling a
+        # verbatim copy with a different title cannot fake independence.
         copied_urls: set[str] = set()
         cluster_of: list[int] = list(range(len(unique_sources)))
         for i in range(len(unique_sources)):
             for j in range(i + 1, len(unique_sources)):
+                same_body = bool(unique_sources[i].text.strip()) and body_fps[i] == body_fps[j]
                 is_copy = (
                     (fps[i] == fps[j] and bool(unique_sources[i].text.strip()))
+                    or same_body
                     or _jaccard(token_sets[i], token_sets[j]) >= self.copy_similarity_threshold
                     or domains[i] == domains[j]
                 )
                 if is_copy and cluster_of[j] != cluster_of[i]:
                     cluster_of[j] = cluster_of[i]
-                    if domains[i] != domains[j] or fps[i] == fps[j] or _jaccard(token_sets[i], token_sets[j]) >= self.copy_similarity_threshold:
+                    if domains[i] != domains[j] or fps[i] == fps[j] or same_body or _jaccard(token_sets[i], token_sets[j]) >= self.copy_similarity_threshold:
                         copied_urls.add(unique_sources[j].url)
 
         independent_clusters = len(set(cluster_of))

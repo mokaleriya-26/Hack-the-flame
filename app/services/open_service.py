@@ -107,6 +107,7 @@ class OpenService:
                 url=request.url,
                 content=content,
                 query=effective_query,
+                source_date=date_value,
             )
             warnings.extend(assessment.warnings)
             # Surface grounded quote & trust metadata through warnings[] when a query exists

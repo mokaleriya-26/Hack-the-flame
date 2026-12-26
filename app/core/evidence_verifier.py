@@ -8,13 +8,15 @@ from typing import Literal, Protocol
 
 from app.api.schemas import WarningItem
 from app.core.freshness_checker import extract_iso_date
-from app.core.trust_scorer import TrustScorer
+from app.core.source_comparator import ComparableSource, SourceComparator
+from app.core.trust_scorer import TrustScorer, analyze_source_authenticity
 
 VerificationStatus = Literal[
     "supported",
     "related_only",
     "missing_evidence",
     "contradictory",
+    "superseded",
     "unqueried",
 ]
 
@@ -115,6 +117,41 @@ def _detect_internal_conflicts(sentences: list[str]) -> list[str]:
     return conflicts[:3]
 
 
+_STALE_SUPERSEDED_RE = re.compile(
+    r"\b(?:superseded\s+by|replaced\s+by|obsoleted\s+by|repealed\s+by|no\s+longer\s+in\s+effect|deprecated\s+in\s+favor\s+of|archived\s+and\s+no\s+longer)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(slots=True)
+class SourceEvidenceRecord:
+    """Structured claim-evidence record preserving exact quotation and provenance."""
+
+    claim: str
+    source_url: str
+    quote: str
+    source_date: str | None
+    authenticity_kind: str
+    trust_score: float
+    status: VerificationStatus
+    is_corroborated: bool = False
+    conflicts: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class MultiSourceVerificationReport:
+    """Aggregated cross-source verification outcome without counting copies as corroboration."""
+
+    claim: str
+    status: VerificationStatus
+    independent_clusters: int
+    supporting_clusters: int
+    corroborated: bool
+    records: list[SourceEvidenceRecord] = field(default_factory=list)
+    conflicts: list[str] = field(default_factory=list)
+    summary: str = ""
+
+
 @dataclass(slots=True)
 class EvidenceAssessment:
     """Grounded verification outcome produced by `DefaultEvidenceVerifier`."""
@@ -125,12 +162,23 @@ class EvidenceAssessment:
     conflicts: list[str] = field(default_factory=list)
     summary: str = ""
     warnings: list[WarningItem] = field(default_factory=list)
+    authenticity_kind: str = "secondary_legit"
+    source_date: str | None = None
+    is_stale: bool = False
+    records: list[SourceEvidenceRecord] = field(default_factory=list)
 
 
 class EvidenceVerifier(Protocol):
     """Contract for grounding extracted slices and assessing source authority."""
 
-    def verify(self, url: str, content: str, query: str | None = None) -> EvidenceAssessment:
+    def verify(
+        self,
+        url: str,
+        content: str,
+        query: str | None = None,
+        *,
+        source_date: str | None = None,
+    ) -> EvidenceAssessment:
         """Evaluate credibility and extract supporting evidence metadata."""
         ...
 
@@ -141,7 +189,15 @@ class DefaultEvidenceVerifier:
     def __init__(self, trust_scorer: TrustScorer | None = None) -> None:
         self.trust_scorer = trust_scorer or TrustScorer()
 
-    def verify(self, url: str, content: str, query: str | None = None) -> EvidenceAssessment:
+    def verify(
+        self,
+        url: str,
+        content: str,
+        query: str | None = None,
+        *,
+        source_date: str | None = None,
+    ) -> EvidenceAssessment:
+        auth = analyze_source_authenticity(url, snippet=(content or "")[:500])
         if not content or not content.strip():
             return EvidenceAssessment(
                 trust_score=0.0,
@@ -150,9 +206,13 @@ class DefaultEvidenceVerifier:
                 conflicts=[],
                 summary="No text content available to verify.",
                 warnings=[WarningItem(code="partial", detail="Requested slice contains no text content.")],
+                authenticity_kind=auth.kind,
+                source_date=extract_iso_date(source_date) if source_date else None,
             )
 
-        trust = self.trust_scorer.score(url=url, snippet=content[:500])
+        effective_date = (extract_iso_date(source_date) if source_date else None) or extract_iso_date(content[:1200])
+        is_stale = bool(_STALE_SUPERSEDED_RE.search(content))
+        trust = self.trust_scorer.score(url=url, snippet=content[:500], published_date=effective_date)
         raw_sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(content) if s.strip()]
         conflicts = _detect_internal_conflicts(raw_sentences)
         warnings: list[WarningItem] = []
@@ -164,20 +224,34 @@ class DefaultEvidenceVerifier:
                     detail=f"Possible conflicting values within slice: {', '.join(conflicts)}.",
                 )
             )
+        if is_stale:
+            warnings.append(
+                WarningItem(
+                    code="outdated",
+                    detail="Source text indicates this information may be superseded, repealed, or deprecated.",
+                )
+            )
 
         if not query or not query.strip():
             # Keep trust_score and any internal conflict warning without inventing a query.
             return EvidenceAssessment(
                 trust_score=trust.score,
                 supporting_quotes=[],
-                status="contradictory" if conflicts else "unqueried",
+                status="contradictory" if conflicts else ("superseded" if is_stale else "unqueried"),
                 conflicts=conflicts,
                 summary=(
                     f"Conflicting details detected ({', '.join(conflicts)})."
                     if conflicts
-                    else f"Trust baseline {trust.score:.2f} (no query provided for claim grounding)."
+                    else (
+                        "Source indicates content has been superseded or replaced."
+                        if is_stale
+                        else f"Trust baseline {trust.score:.2f} (no query provided for claim grounding)."
+                    )
                 ),
                 warnings=warnings,
+                authenticity_kind=auth.kind,
+                source_date=effective_date,
+                is_stale=is_stale,
             )
 
         q_tokens = _content_tokens(query)
@@ -244,6 +318,9 @@ class DefaultEvidenceVerifier:
                     detail=summary,
                 )
             )
+        elif is_stale:
+            status = "superseded"
+            summary = f"Superseded/stale source (trust={trust.score:.2f}): \"{quotes[0][:160]}\""
         elif coverage >= 0.5 or (best_overlap >= 2 and _STRUCTURED_EVIDENCE_RE.search(quotes[0])):
             status = "supported"
             qualifier = " [limiting/negative holding]" if _NEGATIVE_HOLDING_RE.search(quotes[0]) else ""
@@ -252,6 +329,21 @@ class DefaultEvidenceVerifier:
             status = "related_only"
             summary = f"Related text found, not conclusive verification (trust={trust.score:.2f})."
 
+        records = [
+            SourceEvidenceRecord(
+                claim=query.strip(),
+                source_url=url,
+                quote=q,
+                source_date=effective_date,
+                authenticity_kind=auth.kind,
+                trust_score=trust.score,
+                status=status,
+                is_corroborated=False,
+                conflicts=list(conflicts),
+            )
+            for q in quotes
+        ]
+
         return EvidenceAssessment(
             trust_score=trust.score,
             supporting_quotes=quotes,
@@ -259,4 +351,105 @@ class DefaultEvidenceVerifier:
             conflicts=conflicts,
             summary=summary[:300],
             warnings=warnings,
+            authenticity_kind=auth.kind,
+            source_date=effective_date,
+            is_stale=is_stale,
+            records=records,
         )
+
+
+def verify_claims_across_sources(
+    claim: str,
+    sources: list[ComparableSource],
+    *,
+    verifier: DefaultEvidenceVerifier | None = None,
+    comparator: SourceComparator | None = None,
+) -> MultiSourceVerificationReport:
+    """Verify a claim across multiple sources while excluding mirrors/copies from corroboration."""
+    ver = verifier or DefaultEvidenceVerifier()
+    comp = comparator or SourceComparator()
+
+    if not sources:
+        return MultiSourceVerificationReport(
+            claim=claim,
+            status="missing_evidence",
+            independent_clusters=0,
+            supporting_clusters=0,
+            corroborated=False,
+            summary="No sources provided to verify claim.",
+        )
+
+    comp_report = comp.compare(sources)
+    records: list[SourceEvidenceRecord] = []
+    supporting_urls: list[str] = []
+    conflicting_details = list(comp_report.conflicts)
+    all_stale = True
+    any_supported = False
+
+    for src in sources:
+        assessment = ver.verify(url=src.url, content=src.text, query=claim, source_date=src.date)
+        quote = assessment.supporting_quotes[0] if assessment.supporting_quotes else ""
+        is_copy = src.url in comp_report.copied_urls
+        is_indep_corrob = (not is_copy) and (src.url in comp_report.corroborated_urls) and (assessment.status == "supported")
+        if assessment.status == "supported":
+            any_supported = True
+            all_stale = False
+            if not is_copy:
+                supporting_urls.append(src.url)
+        elif assessment.status != "superseded":
+            all_stale = False
+        for c in assessment.conflicts:
+            if c not in conflicting_details:
+                conflicting_details.append(c)
+
+        records.append(
+            SourceEvidenceRecord(
+                claim=claim,
+                source_url=src.url,
+                quote=quote,
+                source_date=assessment.source_date,
+                authenticity_kind=assessment.authenticity_kind,
+                trust_score=assessment.trust_score,
+                status=assessment.status,
+                is_corroborated=is_indep_corrob,
+                conflicts=list(assessment.conflicts),
+            )
+        )
+
+    # Count unique independent supporting clusters (copied/mirrored domains NEVER inflate count).
+    supporting_independent = len({url for url in supporting_urls if url not in comp_report.copied_urls})
+    corroborated = supporting_independent >= 2 and not conflicting_details
+
+    if conflicting_details:
+        overall_status: VerificationStatus = "contradictory"
+        dated_pairs = [f"{r.source_url} ({r.source_date or 'undated'})" for r in records if r.quote][:3]
+        summary = (
+            f"Contradictory evidence detected ({', '.join(conflicting_details[:3])}). "
+            f"Sources: {'; '.join(dated_pairs)}"
+        )[:300]
+    elif corroborated:
+        overall_status = "supported"
+        summary = f"Independently corroborated by {supporting_independent} distinct source(s)."
+    elif any_supported:
+        overall_status = "supported"
+        summary = "Supported by a single independent source (not yet multi-source corroborated)."
+    elif all_stale and records:
+        overall_status = "superseded"
+        summary = "Only superseded or stale sources matched the claim."
+    elif any(r.status == "related_only" for r in records):
+        overall_status = "related_only"
+        summary = "Related text found, but insufficient for direct verification."
+    else:
+        overall_status = "missing_evidence"
+        summary = "No directly matching evidence found across retrieved sources."
+
+    return MultiSourceVerificationReport(
+        claim=claim,
+        status=overall_status,
+        independent_clusters=comp_report.independent_clusters,
+        supporting_clusters=supporting_independent,
+        corroborated=corroborated,
+        records=records,
+        conflicts=conflicting_details,
+        summary=summary,
+    )

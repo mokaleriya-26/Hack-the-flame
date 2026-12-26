@@ -72,6 +72,9 @@ class Settings(BaseSettings):
     secondary_search_timeout_seconds: float = Field(default=6.0, gt=0.0, le=60.0)
     role_secondary_search_enabled: bool = False
     exa_comparison_enabled: bool = False
+    multihop_enabled: bool = True
+    multihop_max_subqueries: int = Field(default=2, ge=0, le=3)
+    multihop_time_budget_seconds: float = Field(default=4.0, gt=0.0, le=30.0)
 
     # Optional external API keys (never required for core functionality)
     openai_api_key: str | None = Field(default=None, repr=False)

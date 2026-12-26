@@ -1263,7 +1263,8 @@ class StructuredContentExtractor:
                     repeated_lines = {ln for ln, cnt in line_page_counts.items() if cnt >= threshold}
 
                 page_num_re = re.compile(r"^(?:page\s+\d+(?:\s+of\s+\d+)?|\d+)$", re.IGNORECASE)
-                prev_table_sig: tuple[int, tuple[str, ...]] | None = None
+                # (col_count, header_row_list, caption, page_number_1indexed)
+                prev_table_info: tuple[int, list[str], str, int] | None = None
                 slice_limit_hit = False
 
                 for page_idx in range(pages_processed):
@@ -1301,28 +1302,51 @@ class StructuredContentExtractor:
                                 )
                             )
 
-                    current_page_last_sig: tuple[int, tuple[str, ...]] | None = None
+                    current_page_last_info: tuple[int, list[str], str, int] | None = None
                     for t_idx, (caption, rows) in enumerate(page_tables[page_idx], start=1):
                         if len(slices) >= self.pdf_max_slices:
                             slice_limit_hit = True
                             break
-                        header_tuple = tuple(h.lower() for h in rows[0])
-                        cur_sig = (len(rows[0]), header_tuple)
+                        if not rows or not rows[0]:
+                            continue
+                        col_count = len(rows[0])
+                        header_lower = tuple(h.lower() for h in rows[0])
                         cont_suffix = ""
-                        if prev_table_sig is not None and prev_table_sig == cur_sig:
-                            cont_suffix = f" (cont. from p. {page_idx})"
-                        current_page_last_sig = cur_sig
+                        effective_caption = caption
+                        effective_rows = rows
 
-                        t_chunks = _format_pdf_table_chunks(caption, rows)
+                        if prev_table_info is not None and prev_table_info[3] == page_idx:
+                            prev_cols, prev_header, prev_cap, _ = prev_table_info
+                            prev_header_lower = tuple(h.lower() for h in prev_header)
+                            if col_count == prev_cols and header_lower == prev_header_lower:
+                                cont_suffix = f" (cont. from p. {page_idx})"
+                                if not effective_caption:
+                                    effective_caption = prev_cap
+                            elif (
+                                col_count == prev_cols
+                                and col_count >= 2
+                                and not caption
+                                and any(_NUMERIC_CELL_RE.match(c or "") for c in rows[0])
+                                and not all(_NUMERIC_CELL_RE.match(c or "") for c in prev_header)
+                            ):
+                                # Headerless multi-page continuation: prepend previous header row so
+                                # every continued data row retains its column headers and units.
+                                effective_rows = [list(prev_header)] + rows
+                                effective_caption = prev_cap
+                                cont_suffix = f" (cont. from p. {page_idx})"
+
+                        current_page_last_info = (col_count, list(effective_rows[0]), effective_caption, page_idx + 1)
+
+                        t_chunks = _format_pdf_table_chunks(effective_caption, effective_rows)
                         for c_idx, (row_suffix, tbl_md) in enumerate(t_chunks, start=1):
                             if len(slices) >= self.pdf_max_slices:
                                 slice_limit_hit = True
                                 break
                             tbl_label = f"Page {page_idx + 1} Table {t_idx}{cont_suffix}"
-                            if caption:
-                                tbl_label += f": {caption}"
-                            elif rows[0] and any(rows[0]):
-                                tbl_label += f": {' / '.join(h for h in rows[0][:3] if h)}"
+                            if effective_caption:
+                                tbl_label += f": {effective_caption}"
+                            elif effective_rows[0] and any(effective_rows[0]):
+                                tbl_label += f": {' / '.join(h for h in effective_rows[0][:3] if h)}"
                             if row_suffix:
                                 tbl_label += f" {row_suffix}"
                             tid_hint = (
@@ -1347,7 +1371,7 @@ class StructuredContentExtractor:
                                     provenance="table",
                                 )
                             )
-                    prev_table_sig = current_page_last_sig
+                    prev_table_info = current_page_last_info
 
                 if image_only_pages > 0:
                     warnings.append(
@@ -1903,6 +1927,18 @@ class StructuredContentExtractor:
                     kind_bonus += 2.4
                 elif has_relevance:
                     kind_bonus += 0.9
+                # Prefer table chunks whose data rows actually contain the queried identifiers/values
+                # rather than only matching the broad repeated table caption/header.
+                if q_tokens and has_relevance:
+                    data_lines = [
+                        ln for ln in s.content.splitlines()
+                        if ln.startswith("|") and "---" not in ln
+                    ][1:]
+                    if data_lines:
+                        data_text = " ".join(data_lines).lower()
+                        row_hits = sum(1 for t in q_tokens if t in data_text)
+                        if row_hits > 0:
+                            kind_bonus += min(2.0, 0.75 * row_hits)
             elif s.kind == "chart" and has_relevance:
                 kind_bonus += 0.8
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Protocol
@@ -14,6 +15,7 @@ from bs4 import BeautifulSoup
 
 from app.api.schemas import AccountCredentials, SourceHint
 from app.core.freshness_checker import extract_iso_date
+from app.core.query_planner import LightweightQueryPlanner, is_subquery_covered
 from app.core.query_processor import ProcessedQuery
 from app.core.trust_scorer import analyze_source_authenticity
 from app.services.exceptions import ServiceError
@@ -691,6 +693,9 @@ class CompositeSearchEngine:
         secondary_min_quality_ratio: float = 0.40,
         enable_role_secondary_search: bool = False,
         comparison_mode: bool = False,
+        multihop_enabled: bool = True,
+        multihop_max_subqueries: int = 2,
+        multihop_time_budget_seconds: float = 4.0,
     ) -> None:
         self.http_client = http_client
         self.fallback_providers = list(fallback_providers or [])
@@ -701,6 +706,10 @@ class CompositeSearchEngine:
         self.secondary_min_quality_ratio = max(0.0, min(1.0, secondary_min_quality_ratio))
         self.enable_role_secondary_search = enable_role_secondary_search
         self.comparison_mode = comparison_mode
+        self.multihop_enabled = multihop_enabled
+        self.multihop_max_subqueries = max(0, min(multihop_max_subqueries, 3))
+        self.multihop_time_budget_seconds = max(0.5, multihop_time_budget_seconds)
+        self.query_planner = LightweightQueryPlanner(max_subqueries=self.multihop_max_subqueries)
 
     @property
     def provider_signature(self) -> str:
@@ -713,6 +722,8 @@ class CompositeSearchEngine:
             flags.append("cmp")
         if not self.secondary_search_enabled:
             flags.append("nosec")
+        if not self.multihop_enabled:
+            flags.append("nomh")
         return f"{base}|{'+'.join(flags)}" if flags else base
 
     @property
@@ -779,6 +790,7 @@ class CompositeSearchEngine:
         providers_called: list[str] = []
         stop_reason = "exhausted"
 
+        deduped_result: list[CandidateDocument] = []
         for idx_p, provider in enumerate(providers):
             providers_called.append(provider.name)
             use_role_pass = (
@@ -825,11 +837,8 @@ class CompositeSearchEngine:
 
             if not self.secondary_search_enabled and succeeded_any and deduped:
                 stop_reason = "secondary_disabled"
-                logger.info(
-                    "Search completed providers=%s raw=%d deduped=%d reason=%s",
-                    providers_called, len(collected), len(deduped), stop_reason,
-                )
-                return deduped
+                deduped_result = deduped
+                break
 
             sufficient, reason = _assess_pool_quality(
                 deduped,
@@ -839,20 +848,46 @@ class CompositeSearchEngine:
             )
             if sufficient:
                 stop_reason = reason
-                logger.info(
-                    "Search completed providers=%s raw=%d deduped=%d reason=%s",
-                    providers_called, len(collected), len(deduped), stop_reason,
-                )
-                return deduped
+                deduped_result = deduped
+                break
             stop_reason = reason
 
-        deduped = deduplicate_candidates(collected, limit=cap)
+        if not deduped_result:
+            deduped_result = deduplicate_candidates(collected, limit=cap)
+
+        # Bounded gap-driven multi-hop subquery retrieval (runs ONLY for multi-hop plans
+        # whose subqueries are not already covered by the primary pool).
+        if self.multihop_enabled and succeeded_any and providers:
+            plan = self.query_planner.plan(processed_query)
+            if plan.is_multi_hop and plan.subqueries:
+                missing_sqs = [
+                    sq for sq in plan.subqueries if not is_subquery_covered(sq, deduped_result)
+                ]
+                if missing_sqs:
+                    mh_provider = providers[0]
+                    started_mh = time.monotonic()
+                    sub_limit = max(5, min(10, cap // 2))
+                    for item in collected:
+                        item.metadata.setdefault("retrieval_step", "primary")
+                    for sq in missing_sqs[: self.multihop_max_subqueries]:
+                        if time.monotonic() - started_mh >= self.multihop_time_budget_seconds:
+                            break
+                        sq_items, sq_err = await self._run_provider(
+                            mh_provider, sq.query, limit=sub_limit, account=account
+                        )
+                        if sq_err is None and sq_items:
+                            for it in sq_items:
+                                it.metadata.setdefault("retrieval_step", "subquery")
+                            collected.extend(sq_items)
+                    deduped_result = deduplicate_candidates(collected, limit=cap)
+                    stop_reason = f"{stop_reason}+multihop({len(missing_sqs)})"
+
         logger.info(
             "Search completed providers=%s raw=%d deduped=%d reason=%s",
-            providers_called, len(collected), len(deduped), stop_reason,
+            providers_called, len(collected), len(deduped_result), stop_reason,
         )
-        if deduped:
-            return deduped
+        if deduped_result:
+            return deduped_result
 
         if not succeeded_any:
             raise ServiceError(
