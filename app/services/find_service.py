@@ -2,35 +2,40 @@
 
 from __future__ import annotations
 
+import logging
+
 from app.api.schemas import FindRequest, FindResponse, FindResult
-from app.core.query_processor import BasicQueryProcessor, QueryProcessor
+from app.core.query_processor import QueryProcessor, SmartQueryProcessor
 from app.core.ranking_engine import RankingEngine
 from app.core.search_engine import SearchEngine
 from app.services.exceptions import NotImplementedServiceError, ServiceError
+from app.utils.cache import SQLiteSearchCache, build_find_cache_key
 from app.utils.limits import fits_byte_limit
+
+logger = logging.getLogger("flame.services.find")
 
 
 class FindService:
-    """Orchestrates query processing, source discovery, and result ranking."""
+    """Orchestrates query processing, caching, source discovery, and ranking."""
 
     def __init__(
         self,
         query_processor: QueryProcessor | None = None,
         search_engine: SearchEngine | None = None,
         ranking_engine: RankingEngine | None = None,
+        cache: SQLiteSearchCache | None = None,
         max_results: int = 10,
+        max_candidates: int = 30,
     ) -> None:
-        self.query_processor = query_processor or BasicQueryProcessor()
+        self.query_processor = query_processor or SmartQueryProcessor()
         self.search_engine = search_engine
         self.ranking_engine = ranking_engine
+        self.cache = cache
         self.max_results = max_results
+        self.max_candidates = max_candidates
 
     async def find(self, request: FindRequest) -> FindResponse:
-        """Process a `/find` request and return ranked sources.
-
-        Phase 2 raises `NotImplementedServiceError` (HTTP 501 `unsupported`)
-        until a discovery backend and ranking engine are wired in Phase 3.
-        """
+        """Process a `/find` request and return ranked, explained sources."""
         max_age_days = request.freshness.max_age_days if request.freshness else None
         processed = self.query_processor.process(
             query=request.query,
@@ -40,14 +45,31 @@ class FindService:
 
         if self.search_engine is None or self.ranking_engine is None:
             raise NotImplementedServiceError(
-                "/find is not implemented yet (Phase 2 API foundation)."
+                "/find search backend is not configured."
             )
 
+        provider_sig = str(getattr(self.search_engine, "provider_signature", "custom"))
+        cache_key: str | None = None
+        # Never cache authenticated requests (risk of leaking scoped/private results).
+        if self.cache is not None and self.cache.enabled and request.account is None:
+            cache_key = build_find_cache_key(
+                normalized_query=processed.normalized_query,
+                role=processed.role,
+                max_age_days=max_age_days,
+                source_search_url=request.source.search_url if request.source else None,
+                provider_signature=provider_sig,
+            )
+            cached = self.cache.get(cache_key)
+            if cached is not None:
+                logger.info("POST /find cache hit")
+                return FindResponse.model_validate(cached)
+
+        candidate_limit = max(self.max_results * 2, min(self.max_candidates, 30))
         candidates = await self.search_engine.search(
             processed_query=processed,
             source=request.source,
             account=request.account,
-            limit=max(self.max_results * 2, 20),
+            limit=candidate_limit,
         )
         ranked = self.ranking_engine.rank(
             processed_query=processed,
@@ -64,6 +86,11 @@ class FindService:
             )
             for item in ranked[: self.max_results]
         ]
+
+        # Guarantee strict 64 KiB contract cap by dropping lowest-ranked trailing items if needed.
+        while results and not fits_byte_limit("/find", {"results": [r.model_dump() for r in results]}):
+            results.pop()
+
         response = FindResponse(results=results)
         if not fits_byte_limit("/find", response.model_dump()):
             raise ServiceError(
@@ -71,4 +98,8 @@ class FindService:
                 message="/find response exceeded the 64 KiB contract limit.",
                 status_code=500,
             )
+
+        if cache_key is not None and self.cache is not None:
+            self.cache.set(cache_key, response.model_dump())
+
         return response

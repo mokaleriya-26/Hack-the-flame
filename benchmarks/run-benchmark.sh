@@ -9,8 +9,9 @@ usage() {
     'PORT        Local engine port (default: 8787)' \
     'QUERY       Query your engine can answer (check mode only)' \
     'NAME        Participant name to show on the leaderboard (required for a new run)' \
+    'TEAM_NAME   Team name to show on the leaderboard (required for a new run)' \
+    'EMAIL       Private contact email for organizers (required for a new run)' \
     'ENGINE_NAME Engine name (default: My engine)' \
-    'PASS        Organizer-issued Flame team pass (required for a new run)' \
     'RESUME      Private id.key handle for an interrupted run (practice or final mode)' \
     'BENCHMARK_URL  Service origin (default: https://bench.hack.produck.dev)'
 }
@@ -26,14 +27,15 @@ if (( $# )); then usage >&2; exit 2; fi
 : "${MODE:=check}"
 : "${BENCHMARK_URL:=https://bench.hack.produck.dev}"
 : "${ENGINE_NAME:=My engine}"
-export PORT QUERY MODE BENCHMARK_URL ENGINE_NAME NAME PASS RESUME
+export PORT QUERY MODE BENCHMARK_URL ENGINE_NAME NAME TEAM_NAME EMAIL RESUME
 
 case "$MODE" in
   check) ;;
   practice|final)
     if [[ -z "${RESUME:-}" ]]; then
       : "${NAME:?Set NAME to your participant name}"
-      : "${PASS:?Set PASS to your Flame team pass}"
+      : "${TEAM_NAME:?Set TEAM_NAME to your team name}"
+      : "${EMAIL:?Set EMAIL to your contact email}"
     fi
     ;;
   *) printf "MODE must be check, practice, or final\n" >&2; exit 2 ;;
@@ -55,7 +57,7 @@ fi
 
 # Put the engine and its children in a separate process group for cleanup.
 set -m
-( unset PASS RESUME PASS_PRIVATE_KEY; exec bash -c "$ENGINE_CMD" ) </dev/null &
+( unset EMAIL RESUME PASS_PRIVATE_KEY; exec bash -c "$ENGINE_CMD" ) </dev/null &
 engine_pid=$!
 set +m
 trap 'kill -- "-$engine_pid" 2>/dev/null || true; wait "$engine_pid" 2>/dev/null || true' EXIT
@@ -78,7 +80,7 @@ fi
 node --input-type=module <<'JS'
 import { setTimeout as sleep } from "node:timers/promises";
 
-const { PORT, QUERY, MODE, BENCHMARK_URL, ENGINE_NAME, NAME, PASS, RESUME } = process.env;
+const { PORT, QUERY, MODE, BENCHMARK_URL, ENGINE_NAME, NAME, TEAM_NAME, EMAIL, RESUME } = process.env;
 const contract = "agent-search/1";
 const engine = `http://127.0.0.1:${PORT}`;
 const limits = { "/find": 65536, "/inspect": 65536, "/open": 262144 };
@@ -152,17 +154,34 @@ async function play() {
     throw new Error("BENCHMARK_URL must use HTTPS unless it points to a loopback host");
   }
   let runKey;
-  async function request(path, data) {
-    const response = await fetch(new URL(path, service), {
-      method: data === undefined ? "GET" : "POST",
-      headers: { "Content-Type": "application/json", ...(runKey && { Authorization: `Bearer ${runKey}` }) },
-      body: data === undefined ? undefined : JSON.stringify(data),
-      redirect: "error",
-      signal: AbortSignal.timeout(30000),
-    });
-    const answer = await response.json();
-    if (!response.ok) throw new Error(answer.error?.message ?? `Benchmark service returned HTTP ${response.status}`);
-    return answer;
+  async function request(path, data, retryStep = false) {
+    const giveUpAt = Date.now() + 120_000;
+    for (;;) {
+      const response = await fetch(new URL(path, service), {
+        method: data === undefined ? "GET" : "POST",
+        headers: { "Content-Type": "application/json", ...(runKey && { Authorization: `Bearer ${runKey}` }) },
+        body: data === undefined ? undefined : JSON.stringify(data),
+        redirect: "error",
+        signal: AbortSignal.timeout(30000),
+      });
+      const answer = await response.json().catch((error) => {
+        if (response.status !== 429) throw error;
+        return null;
+      });
+      if (response.status === 429) {
+        const retry = response.headers.get("Retry-After");
+        const message = answer?.error?.message ?? "Benchmark request rate limit reached.";
+        const parsedDate = Date.parse(retry ?? "");
+        const wait = retry && /^\d+$/.test(retry) ? Number(retry) * 1000 : Number.isNaN(parsedDate) ? 1000 : Math.max(0, parsedDate - Date.now());
+        if (retryStep && Date.now() + wait <= giveUpAt) {
+          await sleep(wait);
+          continue;
+        }
+        throw new Error(retry ? `${message} (Retry-After: ${retry})` : message);
+      }
+      if (!response.ok) throw new Error(answer?.error?.message ?? `Benchmark service returned HTTP ${response.status}`);
+      return answer;
+    }
   }
 
   let runId;
@@ -172,8 +191,10 @@ async function play() {
   } else {
     const name = NAME.trim();
     if (!name || name.length > 60) throw new Error("NAME must be 1 to 60 characters");
+    const teamName = TEAM_NAME.trim();
+    if (!teamName || teamName.length > 80) throw new Error("TEAM_NAME must be 1 to 80 characters");
     ({ runId, runKey } = await request("/v1/runs", {
-      name, pass: PASS.trim(), engineName: ENGINE_NAME, builtOn: [], kind: MODE, contract,
+      name, teamName, email: EMAIL.trim().toLowerCase(), engineName: ENGINE_NAME, builtOn: [], kind: MODE, contract, event: "flame",
     }));
   }
   const path = `/v1/runs/${encodeURIComponent(runId)}`;
@@ -185,7 +206,7 @@ async function play() {
   let wake;
   let last;
   for (;;) {
-    const step = await request(path + "/steps", { replies: replies.splice(0) });
+    const step = await request(path + "/steps", { replies: replies.splice(0) }, true);
     const place = step.place === null ? "" : `, place ${step.place} in line`;
     const progress = `${step.state}${place}: ${step.progress.done} of ${step.progress.total} tasks played`;
     if (progress !== last) console.log(last = progress);

@@ -1,13 +1,60 @@
-"""FastAPI dependency providers for injecting services into routes."""
+"""FastAPI dependency providers for injecting configured services into routes."""
 
 from __future__ import annotations
 
 from fastapi import Request
 
 from app.config import Settings
+from app.core.freshness_checker import DefaultFreshnessChecker
+from app.core.query_processor import SmartQueryProcessor
+from app.core.ranking_engine import BM25RankingEngine, RankingWeights
+from app.core.search_engine import (
+    BraveSearchProvider,
+    CompositeSearchEngine,
+    ConfigurableJsonSearchProvider,
+    SearchProvider,
+    TavilySearchProvider,
+)
+from app.core.spam_detector import SpamDetector
+from app.core.trust_scorer import TrustScorer
 from app.services.find_service import FindService
 from app.services.inspect_service import InspectService
 from app.services.open_service import OpenService
+from app.utils.cache import SQLiteSearchCache
+from app.utils.safe_http import SafeHttpClient
+
+
+def build_fallback_providers(settings: Settings, http_client: SafeHttpClient) -> list[SearchProvider]:
+    """Assemble optional fallback search providers from environment configuration."""
+    mode = settings.search_provider
+    if mode == "none":
+        return []
+
+    providers: list[SearchProvider] = []
+    if mode in {"auto", "generic_json"} and settings.search_provider_url:
+        providers.append(
+            ConfigurableJsonSearchProvider(
+                settings.search_provider_url,
+                http_client,
+                query_param=settings.search_provider_query_param,
+            )
+        )
+    if mode in {"auto", "brave"} and settings.brave_search_api_key:
+        providers.append(BraveSearchProvider(settings.brave_search_api_key, http_client))
+    if mode in {"auto", "tavily"} and settings.tavily_api_key:
+        providers.append(TavilySearchProvider(settings.tavily_api_key, http_client))
+    return providers
+
+
+def has_fallback_search_provider(settings: Settings) -> bool:
+    """Return True when at least one non-request fallback search provider is configured."""
+    if settings.search_provider == "none":
+        return False
+    return bool(
+        (settings.search_provider in {"auto", "generic_json"} and settings.search_provider_url)
+        or (settings.search_provider in {"auto", "brave"} and settings.brave_search_api_key)
+        or (settings.search_provider in {"auto", "tavily"} and settings.tavily_api_key)
+    )
 
 
 def get_app_settings(request: Request) -> Settings:
@@ -16,7 +63,48 @@ def get_app_settings(request: Request) -> Settings:
 
 def get_find_service(request: Request) -> FindService:
     settings: Settings = request.app.state.settings
-    return FindService(max_results=settings.max_find_results)
+    http_client = SafeHttpClient(
+        timeout_seconds=settings.search_timeout_seconds,
+        max_bytes=settings.max_fetch_bytes,
+        max_redirects=settings.max_redirects,
+        user_agent=settings.user_agent,
+        allow_private=settings.allow_private_network_urls,
+    )
+    fallback_providers = build_fallback_providers(settings, http_client)
+    search_engine = CompositeSearchEngine(
+        http_client=http_client,
+        fallback_providers=fallback_providers,
+        max_candidates=settings.max_search_candidates,
+        query_param=settings.search_provider_query_param,
+    )
+    weights = RankingWeights(
+        relevance=settings.rank_weight_relevance,
+        role=settings.rank_weight_role,
+        trust=settings.rank_weight_trust,
+        freshness=settings.rank_weight_freshness,
+        quality=settings.rank_weight_quality,
+        phrase=settings.rank_weight_phrase,
+        spam_penalty=settings.rank_weight_spam_penalty,
+    )
+    ranking_engine = BM25RankingEngine(
+        weights=weights,
+        trust_scorer=TrustScorer(),
+        freshness_checker=DefaultFreshnessChecker(),
+        spam_detector=SpamDetector(penalty_weight=weights.spam_penalty),
+    )
+    cache = SQLiteSearchCache(
+        settings.resolved_cache_db_path,
+        enabled=settings.cache_enabled,
+        ttl_seconds=settings.cache_ttl_seconds,
+    )
+    return FindService(
+        query_processor=SmartQueryProcessor(),
+        search_engine=search_engine,
+        ranking_engine=ranking_engine,
+        cache=cache,
+        max_results=settings.max_find_results,
+        max_candidates=settings.max_search_candidates,
+    )
 
 
 def get_inspect_service(request: Request) -> InspectService:

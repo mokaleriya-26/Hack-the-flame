@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app import __version__
+from app.api.dependencies import has_fallback_search_provider
 from app.api.routes import find, inspect, open as open_route
 from app.api.schemas import ErrorDetail, ErrorResponse, HealthResponse
 from app.config import Settings, get_settings
@@ -130,6 +131,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body = ErrorResponse(error=ErrorDetail(code="internal", message="Internal server error."))
         return JSONResponse(status_code=500, content=body.model_dump())
 
+    @app.get("/", tags=["system"])
+    async def root() -> dict[str, object]:
+        return {
+            "project": "Hack the Flame 2.0 - AI Agent Search Engine",
+            "status": "running",
+            "message": "Search engine API is operational",
+            "endpoints": {
+                "health": "/health",
+                "documentation": "/docs",
+                "find": "POST /find",
+                "inspect": "POST /inspect",
+                "open": "POST /open",
+            },
+        }
+
     @app.get("/health", response_model=HealthResponse, tags=["system"])
     async def health_check() -> HealthResponse:
         return HealthResponse(
@@ -143,7 +159,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             timestamp=datetime.now(timezone.utc).isoformat(),
             endpoints={
                 "/health": "ready",
-                "/find": "phase_2_placeholder",
+                "/find": (
+                    "ready_fallback_configured"
+                    if has_fallback_search_provider(cfg)
+                    else "ready_requires_source_or_provider"
+                ),
                 "/inspect": "phase_2_placeholder",
                 "/open": "phase_2_placeholder",
             },

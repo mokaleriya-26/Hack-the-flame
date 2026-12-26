@@ -1,0 +1,295 @@
+"""SSRF-safe, redirect-validating, size-capped async HTTP client."""
+
+from __future__ import annotations
+
+import ipaddress
+import socket
+from dataclasses import dataclass
+from typing import Mapping
+from urllib.parse import urljoin, urlparse
+
+import httpx
+
+from app.utils.url_utils import is_valid_http_url, url_origin
+
+_BLOCKED_HOSTNAMES = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "metadata.google.internal",
+        "metadata.goog",
+        "ip6-localhost",
+        "ip6-loopback",
+    }
+)
+_CLOUD_METADATA_IPS = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("169.254.170.2"),
+        ipaddress.ip_address("100.100.100.200"),
+    }
+)
+
+
+class UnsafeURLError(ValueError):
+    """Raised when a URL fails scheme, hostname, or IP safety checks."""
+
+
+class ResponseTooLargeError(RuntimeError):
+    """Raised when an HTTP response body exceeds `max_bytes`."""
+
+
+class TooManyRedirectsError(RuntimeError):
+    """Raised when a server exceeds `max_redirects`."""
+
+
+@dataclass(slots=True)
+class SafeHttpResponse:
+    """Bounded, UTF-8-ready HTTP response returned by `SafeHttpClient`."""
+
+    url: str
+    final_url: str
+    status_code: int
+    headers: dict[str, str]
+    body: bytes
+
+    @property
+    def content_type(self) -> str:
+        return self.headers.get("content-type", "").lower()
+
+    @property
+    def last_modified(self) -> str | None:
+        return self.headers.get("last-modified")
+
+    def text(self) -> str:
+        charset = "utf-8"
+        ct = self.content_type
+        if "charset=" in ct:
+            charset = ct.split("charset=", 1)[1].split(";", 1)[0].strip().strip('"') or "utf-8"
+        try:
+            return self.body.decode(charset, errors="replace")
+        except LookupError:
+            return self.body.decode("utf-8", errors="replace")
+
+
+def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip in _CLOUD_METADATA_IPS
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def validate_public_url(
+    url: str,
+    *,
+    resolve_dns: bool = True,
+    allow_private: bool = False,
+) -> str:
+    """Validate that `url` is safe to fetch (HTTP/HTTPS, non-local, non-private).
+
+    Blocks localhost, private RFC1918/ULA ranges, link-local / cloud metadata
+    endpoints, and unsupported schemes. DNS resolution checks resolved IPs when
+    `resolve_dns=True` to defend against hostnames pointing at internal IPs.
+    """
+    cleaned = url.strip()
+    if not is_valid_http_url(cleaned):
+        raise UnsafeURLError("Only absolute HTTP and HTTPS URLs are permitted.")
+
+    parsed = urlparse(cleaned)
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not hostname:
+        raise UnsafeURLError("URL is missing a hostname.")
+
+    if allow_private:
+        return cleaned
+
+    if hostname in _BLOCKED_HOSTNAMES or hostname.endswith(".localhost"):
+        raise UnsafeURLError(f"Blocked internal hostname: {hostname}")
+
+    # Direct IP literal check
+    try:
+        ip_literal = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        if _is_disallowed_ip(ip_literal):
+            raise UnsafeURLError(f"Blocked non-public IP address: {hostname}")
+        return cleaned
+
+    if resolve_dns:
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            raise UnsafeURLError(f"Could not resolve hostname: {hostname}") from exc
+        if not infos:
+            raise UnsafeURLError(f"No DNS records for hostname: {hostname}")
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            addr_str = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr_str)
+            except ValueError:
+                continue
+            if _is_disallowed_ip(resolved_ip):
+                raise UnsafeURLError(f"Hostname {hostname} resolved to blocked IP: {addr_str}")
+
+    return cleaned
+
+
+class SafeHttpClient:
+    """Async HTTP client with SSRF guards, manual redirect validation, and byte caps."""
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = 10.0,
+        max_bytes: int = 2_097_152,
+        max_redirects: int = 5,
+        user_agent: str = "FlameAgentSearch/0.1",
+        allow_private: bool = False,
+        resolve_dns: bool = True,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.timeout_seconds = timeout_seconds
+        self.max_bytes = max_bytes
+        self.max_redirects = max_redirects
+        self.user_agent = user_agent
+        self.allow_private = allow_private
+        self.resolve_dns = resolve_dns
+        self._transport = transport
+
+    def _build_client(self, timeout: float) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout),
+            follow_redirects=False,
+            transport=self._transport,
+            headers={"User-Agent": self.user_agent},
+        )
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: Mapping[str, str | int] | None = None,
+        headers: Mapping[str, str] | None = None,
+        json_body: dict[str, object] | None = None,
+        cookie: str | None = None,
+        cookie_allowed_origin: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> SafeHttpResponse:
+        """Perform a guarded HTTP request, revalidating every redirect target."""
+        current_url = validate_public_url(
+            url,
+            resolve_dns=self.resolve_dns,
+            allow_private=self.allow_private,
+        )
+        timeout = timeout_seconds if timeout_seconds is not None else self.timeout_seconds
+        req_headers = dict(headers or {})
+        allowed_origin = url_origin(cookie_allowed_origin) if cookie_allowed_origin else None
+
+        async with self._build_client(timeout) as client:
+            for redirect_count in range(self.max_redirects + 1):
+                hop_headers = dict(req_headers)
+                if cookie and allowed_origin and url_origin(current_url) == allowed_origin:
+                    hop_headers["Cookie"] = cookie
+
+                req_method = method if redirect_count == 0 else "GET"
+                req_params = params if redirect_count == 0 else None
+                req_json = json_body if redirect_count == 0 else None
+
+                async with client.stream(
+                    req_method,
+                    current_url,
+                    params=req_params,
+                    headers=hop_headers,
+                    json=req_json,
+                ) as response:
+                    if 300 <= response.status_code < 400:
+                        location = response.headers.get("location")
+                        if not location:
+                            return SafeHttpResponse(
+                                url=url,
+                                final_url=str(response.url),
+                                status_code=response.status_code,
+                                headers={k.lower(): v for k, v in response.headers.items()},
+                                body=b"",
+                            )
+                        if redirect_count >= self.max_redirects:
+                            raise TooManyRedirectsError(
+                                f"Exceeded max redirects ({self.max_redirects})."
+                            )
+                        next_url = urljoin(str(response.url), location)
+                        current_url = validate_public_url(
+                            next_url,
+                            resolve_dns=self.resolve_dns,
+                            allow_private=self.allow_private,
+                        )
+                        continue
+
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.aiter_bytes():
+                        total += len(chunk)
+                        if total > self.max_bytes:
+                            raise ResponseTooLargeError(
+                                f"Response exceeded {self.max_bytes} bytes limit."
+                            )
+                        chunks.append(chunk)
+
+                    return SafeHttpResponse(
+                        url=url,
+                        final_url=str(response.url),
+                        status_code=response.status_code,
+                        headers={k.lower(): v for k, v in response.headers.items()},
+                        body=b"".join(chunks),
+                    )
+
+        raise TooManyRedirectsError(f"Exceeded max redirects ({self.max_redirects}).")
+
+    async def get(
+        self,
+        url: str,
+        *,
+        params: Mapping[str, str | int] | None = None,
+        headers: Mapping[str, str] | None = None,
+        cookie: str | None = None,
+        cookie_allowed_origin: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> SafeHttpResponse:
+        return await self.request(
+            "GET",
+            url,
+            params=params,
+            headers=headers,
+            cookie=cookie,
+            cookie_allowed_origin=cookie_allowed_origin,
+            timeout_seconds=timeout_seconds,
+        )
+
+    async def post_json(
+        self,
+        url: str,
+        *,
+        json_body: dict[str, object],
+        headers: Mapping[str, str] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> SafeHttpResponse:
+        return await self.request(
+            "POST",
+            url,
+            headers=headers,
+            json_body=json_body,
+            timeout_seconds=timeout_seconds,
+        )

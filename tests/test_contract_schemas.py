@@ -77,6 +77,9 @@ def test_find_response_enforces_constraints() -> None:
         FindResult(url="https://example.org", title="Bad date", date="12/01/2026", trust=0.5, why="No.")
 
     with pytest.raises(ValidationError):
+        FindResult(url="https://example.org", title="Impossible date", date="2026-02-30", trust=0.5, why="No.")
+
+    with pytest.raises(ValidationError):
         FindResult(url="https://example.org", title="Bad trust", date=None, trust=1.5, why="No.")
 
     with pytest.raises(ValidationError):

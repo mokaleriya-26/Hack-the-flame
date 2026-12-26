@@ -33,14 +33,34 @@ class Settings(BaseSettings):
     log_dir: Path = Path("logs")
 
     request_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
+    search_timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0)
+    max_search_candidates: int = Field(default=30, ge=1, le=100)
+    max_fetch_bytes: int = Field(default=2_097_152, ge=1024, le=10_485_760)
+    max_redirects: int = Field(default=5, ge=0, le=10)
+    search_concurrency: int = Field(default=4, ge=1, le=16)
+    allow_private_network_urls: bool = False
     user_agent: str = "FlameAgentSearch/0.1 (+https://github.com/mokaleriya-26/Hack-the-flame)"
 
-    # Cache & response bounds (used starting in Phase 3+)
+    # Cache & response bounds
     cache_enabled: bool = True
     cache_ttl_seconds: int = Field(default=300, ge=0)
     cache_db_path: Path = Path("data/cache.db")
     max_find_results: int = Field(default=10, ge=1, le=10)
     max_outline_slices: int = Field(default=200, ge=1, le=200)
+
+    # Ranking weights (normalized in BM25RankingEngine)
+    rank_weight_relevance: float = Field(default=0.35, ge=0.0)
+    rank_weight_role: float = Field(default=0.28, ge=0.0)
+    rank_weight_trust: float = Field(default=0.18, ge=0.0)
+    rank_weight_freshness: float = Field(default=0.09, ge=0.0)
+    rank_weight_quality: float = Field(default=0.05, ge=0.0)
+    rank_weight_phrase: float = Field(default=0.05, ge=0.0)
+    rank_weight_spam_penalty: float = Field(default=0.35, ge=0.0)
+
+    # Optional fallback search provider (no API key required for direct source.search_url)
+    search_provider: Literal["auto", "none", "generic_json", "brave", "tavily"] = "auto"
+    search_provider_url: str | None = None
+    search_provider_query_param: str = "q"
 
     # Optional external API keys (never required for core functionality)
     openai_api_key: str | None = Field(default=None, repr=False)

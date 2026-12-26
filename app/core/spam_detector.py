@@ -1,0 +1,113 @@
+"""Lightweight explainable spam and low-quality content detector."""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from urllib.parse import urlparse
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+_CLICKBAIT_RE = re.compile(
+    r"\b(you won'?t believe|shocking|secret trick|must read|mind[- ]?blowing|"
+    r"top\s+\d+\s+(?:best|amazing|insane|ultimate)|100%\s+guaranteed|click\s+here)\b",
+    re.IGNORECASE,
+)
+_AFFILIATE_RE = re.compile(
+    r"\b(affiliate\s+link|commission|promo\s+code|coupon\s+code|use\s+code|"
+    r"check\s+price|buy\s+now|limited[- ]time\s+offer|best\s+price\s+on\s+amazon)\b",
+    re.IGNORECASE,
+)
+_EXCESSIVE_PUNCT_RE = re.compile(r"[!?]{3,}")
+_SUSPICIOUS_QUERY_RE = re.compile(r"(aff(?:iliate)?_id=|click_id=|subid=|coupon=|redirect=)", re.IGNORECASE)
+
+
+@dataclass(slots=True)
+class SpamAssessment:
+    """Spam score (`0.0` clean to `1.0` severe), signals, and explanation."""
+
+    spam_score: float
+    penalty: float
+    signals: list[str] = field(default_factory=list)
+    explanation: str = "No strong spam signals detected."
+
+
+class SpamDetector:
+    """Heuristic spam/low-quality detector that avoids punishing normal commercial pages."""
+
+    def __init__(self, penalty_weight: float = 0.35) -> None:
+        self.penalty_weight = penalty_weight
+
+    def assess(
+        self,
+        *,
+        url: str,
+        title: str = "",
+        snippet: str = "",
+        body_text: str | None = None,
+    ) -> SpamAssessment:
+        combined = f"{title} {snippet} {body_text or ''}".strip()
+        tokens = [t.lower() for t in _TOKEN_RE.findall(combined) if len(t) >= 3]
+        signals: list[str] = []
+        score = 0.0
+
+        # 1. Keyword stuffing / repetition ratio
+        if len(tokens) >= 12:
+            counts = Counter(tokens)
+            most_common_count = counts.most_common(1)[0][1]
+            ratio = most_common_count / len(tokens)
+            if ratio >= 0.22:
+                score += min(0.40, ratio * 1.4)
+                signals.append("keyword_stuffing")
+
+        # 2. Repetitive 3-grams (generated/template filler)
+        if len(tokens) >= 18:
+            trigrams = [tuple(tokens[i : i + 3]) for i in range(len(tokens) - 2)]
+            repeated = sum(1 for c in Counter(trigrams).values() if c >= 3)
+            if repeated >= 1:
+                score += min(0.25, 0.12 * repeated)
+                signals.append("repetitive_phrases")
+
+        # 3. Clickbait / hype title patterns
+        if _CLICKBAIT_RE.search(title) or _EXCESSIVE_PUNCT_RE.search(title):
+            score += 0.22
+            signals.append("clickbait_title")
+
+        # 4. Affiliate-heavy wording
+        affiliate_hits = _AFFILIATE_RE.findall(combined)
+        if affiliate_hits:
+            score += min(0.30, 0.12 * len({h.lower() for h in affiliate_hits}))
+            signals.append("affiliate_heavy")
+
+        # 5. Very thin content
+        if len(snippet.strip()) < 20 and not body_text:
+            score += 0.08
+            signals.append("thin_snippet")
+
+        # 6. Suspicious URL redirect / affiliate query parameters
+        parsed = urlparse(url)
+        if _SUSPICIOUS_QUERY_RE.search(parsed.query or ""):
+            score += 0.20
+            signals.append("suspicious_url_params")
+
+        # 7. Title/snippet mismatch (only flag when both are substantive and share no 4-char stem)
+        title_stems = {t[:4].lower() for t in _TOKEN_RE.findall(title) if len(t) >= 4}
+        snippet_stems = {t[:4].lower() for t in _TOKEN_RE.findall(snippet) if len(t) >= 4}
+        if len(title_stems) >= 4 and len(snippet_stems) >= 12:
+            if not (title_stems & snippet_stems):
+                score += 0.12
+                signals.append("title_snippet_mismatch")
+
+        clamped = round(max(0.0, min(1.0, score)), 4)
+        penalty = round(clamped * self.penalty_weight, 4)
+        if not signals:
+            explanation = "No strong spam signals detected."
+        else:
+            explanation = "Detected low-quality signals: " + ", ".join(signals) + "."
+
+        return SpamAssessment(
+            spam_score=clamped,
+            penalty=penalty,
+            signals=signals,
+            explanation=explanation,
+        )

@@ -6,6 +6,7 @@ Source: https://hack.produck.dev/flame/benchmark
 from __future__ import annotations
 
 import re
+from datetime import date as _date
 from typing import Literal
 from urllib.parse import urlparse
 
@@ -32,6 +33,10 @@ def _validate_iso_date(value: str | None) -> str | None:
         return None
     if not _ISO_DATE_RE.match(value):
         raise ValueError("Date must be in YYYY-MM-DD format or null.")
+    try:
+        _date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("Date must be a valid YYYY-MM-DD calendar date.") from exc
     return value
 
 
@@ -41,7 +46,7 @@ class AccountCredentials(BaseModel):
     Must never be logged or persisted.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     username: str = Field(..., repr=False)
     password: str = Field(..., repr=False)
@@ -52,7 +57,7 @@ class AccountCredentials(BaseModel):
 class FreshnessFilter(BaseModel):
     """Maximum acceptable document age in days."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     max_age_days: int = Field(..., gt=0)
 
@@ -60,7 +65,7 @@ class FreshnessFilter(BaseModel):
 class SourceHint(BaseModel):
     """Optional benchmark test-site search entry point."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     search_url: str
 
