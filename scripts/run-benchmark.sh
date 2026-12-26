@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   printf '%s\n' \
-    'Usage: [MODE=check|practice|final] bash run-benchmark.sh' \
+    'Usage: [MODE=check|practice|final|fetch] bash run-benchmark.sh' \
     'Requires Bash and Node.js 22+.' \
     'ENGINE_CMD  Trusted foreground server command (default: python3 server.py --port $PORT)' \
     'PORT        Local engine port (default: 8787)' \
@@ -31,6 +31,9 @@ export PORT QUERY MODE BENCHMARK_URL ENGINE_NAME NAME TEAM_NAME EMAIL RESUME
 
 case "$MODE" in
   check) ;;
+  fetch)
+    : "${RESUME:?Set RESUME to the private id.key handle to fetch a report}"
+    ;;
   practice|final)
     if [[ -z "${RESUME:-}" ]]; then
       : "${NAME:?Set NAME to your participant name}"
@@ -38,7 +41,7 @@ case "$MODE" in
       : "${EMAIL:?Set EMAIL to your contact email}"
     fi
     ;;
-  *) printf "MODE must be check, practice, or final\n" >&2; exit 2 ;;
+  *) printf "MODE must be check, practice, final, or fetch\n" >&2; exit 2 ;;
 esac
 if ! [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT > 65535 )); then
   printf "PORT must be an integer from 1 to 65535\n" >&2
@@ -49,36 +52,136 @@ if ! command -v node >/dev/null || ! node -e 'process.exit(Number(process.versio
   exit 2
 fi
 
-port_ready() { ( : >"/dev/tcp/127.0.0.1/$PORT" ) 2>/dev/null; }
-if port_ready; then
-  printf "Port %s is already in use\n" "$PORT" >&2
-  exit 1
-fi
-
-# Put the engine and its children in a separate process group for cleanup.
-set -m
-( unset EMAIL RESUME PASS_PRIVATE_KEY; exec bash -c "$ENGINE_CMD" ) </dev/null &
-engine_pid=$!
-set +m
-trap 'kill -- "-$engine_pid" 2>/dev/null || true; wait "$engine_pid" 2>/dev/null || true' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-for ((attempt=0; attempt<30; attempt++)); do
-  if ! kill -0 "$engine_pid" 2>/dev/null; then
-    printf "Engine exited before it was ready\n" >&2
+if [[ "$MODE" != "fetch" ]]; then
+  port_ready() { ( : >"/dev/tcp/127.0.0.1/$PORT" ) 2>/dev/null; }
+  if port_ready; then
+    printf "Port %s is already in use\n" "$PORT" >&2
     exit 1
   fi
-  if port_ready; then break; fi
-  sleep 1
-done
-if ! port_ready; then
-  printf "Engine did not listen on 127.0.0.1:%s within 30s\n" "$PORT" >&2
-  exit 1
+
+  # Put the engine and its children in a separate process group for cleanup.
+  set -m
+  ( unset EMAIL RESUME PASS_PRIVATE_KEY; exec bash -c "$ENGINE_CMD" ) </dev/null &
+  engine_pid=$!
+  set +m
+  trap 'kill -- "-$engine_pid" 2>/dev/null || true; wait "$engine_pid" 2>/dev/null || true' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  for ((attempt=0; attempt<30; attempt++)); do
+    if ! kill -0 "$engine_pid" 2>/dev/null; then
+      printf "Engine exited before it was ready\n" >&2
+      exit 1
+    fi
+    if port_ready; then break; fi
+    sleep 1
+  done
+  if ! port_ready; then
+    printf "Engine did not listen on 127.0.0.1:%s within 30s\n" "$PORT" >&2
+    exit 1
+  fi
 fi
 
 node --input-type=module <<'JS'
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+
+const SENSITIVE_KEY_RE = /^(?:runkey|resume|resumehandle|email|authorization|cookie|set-cookie|apikey|api_key|x-api-key|bearer|resulturl|result_url|password|secret)$/i;
+const SENSITIVE_SUBSTR_RE = /(?:secret|password|api[_-]?key|authorization|cookie|runkey|resume)/i;
+const EMAIL_VALUE_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+
+function sanitizeReportValue(value) {
+  if (typeof value === "string") {
+    let cleaned = value.replace(EMAIL_VALUE_RE, "[REDACTED_EMAIL]");
+    if (/\/run#/i.test(cleaned) || /\bBearer\s+\S+/i.test(cleaned)) {
+      cleaned = "[REDACTED]";
+    }
+    return cleaned;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeReportValue(item));
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      // Preserve legitimate numeric token-usage stats (tokens, medianTokens, totalTokens, etc.).
+      if (typeof v === "number" && /token/i.test(k)) {
+        out[k] = v;
+        continue;
+      }
+      if (SENSITIVE_KEY_RE.test(k) || SENSITIVE_SUBSTR_RE.test(k)) {
+        continue;
+      }
+      out[k] = sanitizeReportValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function renderMarkdownSummary(report) {
+  const lines = ["# Benchmark Run Report", ""];
+  lines.push(`- **State:** ${report.state ?? "unknown"}`);
+  const res = report.result && typeof report.result === "object" ? report.result : null;
+  if (res && typeof res.solved === "number" && typeof res.total === "number") {
+    lines.push(`- **Score:** ${res.solved} / ${res.total}`);
+  }
+  if (res) {
+    for (const field of ["medianTokens", "totalTokens", "avgTokens", "tokens"]) {
+      if (typeof res[field] === "number") {
+        lines.push(`- **${field}:** ${res[field]}`);
+      }
+    }
+  }
+  const categories = res?.categories ?? report.categories;
+  if (categories && typeof categories === "object" && !Array.isArray(categories)) {
+    lines.push("", "## Categories", "", "| Category | Result |", "| --- | --- |");
+    for (const [name, val] of Object.entries(categories)) {
+      const rendered = typeof val === "object" && val !== null ? JSON.stringify(val) : String(val);
+      lines.push(`| ${name} | ${rendered} |`);
+    }
+  }
+  const tasks = res?.tasks ?? report.tasks;
+  if (Array.isArray(tasks) && tasks.length) {
+    lines.push("", "## Tasks", "", "| Task | Category | Status | Tokens |", "| --- | --- | --- | --- |");
+    for (const t of tasks) {
+      if (!t || typeof t !== "object") continue;
+      const tid = t.id ?? t.taskId ?? "-";
+      const cat = t.category ?? "-";
+      const status = t.passed === true ? "PASS" : t.passed === false ? "FAIL" : String(t.status ?? "-");
+      const tok = typeof t.tokens === "number" ? t.tokens : "-";
+      lines.push(`| ${tid} | ${cat} | ${status} | ${tok} |`);
+    }
+  }
+  lines.push("");
+  return lines.join("\n");
+}
+
+function saveBenchmarkReport(view, logDir = "logs") {
+  const sanitized = sanitizeReportValue(view);
+  mkdirSync(logDir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  let jsonPath = join(logDir, `benchmark-${stamp}.run.json`);
+  let mdPath = join(logDir, `benchmark-${stamp}.run.md`);
+  let suffix = 0;
+  for (;;) {
+    try {
+      writeFileSync(jsonPath, JSON.stringify(sanitized, null, 2) + "\n", { encoding: "utf8", flag: "wx" });
+      break;
+    } catch (err) {
+      if (err && err.code === "EEXIST") {
+        suffix += 1;
+        jsonPath = join(logDir, `benchmark-${stamp}-${suffix}.run.json`);
+        mdPath = join(logDir, `benchmark-${stamp}-${suffix}.run.md`);
+        continue;
+      }
+      throw err;
+    }
+  }
+  writeFileSync(mdPath, renderMarkdownSummary(sanitized), { encoding: "utf8", flag: "wx" });
+  return { jsonPath, mdPath, sanitized };
+}
 
 const { PORT, QUERY, MODE, BENCHMARK_URL, ENGINE_NAME, NAME, TEAM_NAME, EMAIL, RESUME } = process.env;
 const contract = "agent-search/1";
@@ -290,6 +393,12 @@ async function play() {
   for (;;) {
     const view = await request(path);
     if (view.state === "graded" || view.state === "void") {
+      try {
+        const saved = saveBenchmarkReport(view);
+        console.log(`Saved sanitized report: ${saved.jsonPath} and ${saved.mdPath}`);
+      } catch (err) {
+        console.error(`Warning: failed to save local benchmark report: ${err.message}`);
+      }
       if (view.result) console.log(`solved ${view.result.solved} of ${view.result.total}`);
       if (view.state === "void") throw new Error("The benchmark run was void");
       return;
@@ -298,8 +407,45 @@ async function play() {
   }
 }
 
+async function fetchReport() {
+  const service = new URL(BENCHMARK_URL);
+  const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(service.hostname);
+  if (service.protocol !== "https:" && !(service.protocol === "http:" && loopback)) {
+    throw new Error("BENCHMARK_URL must use HTTPS unless it points to a loopback host");
+  }
+  if (!RESUME || !/^[\w-]+\.[\w-]+$/.test(RESUME)) {
+    throw new Error("RESUME must be the private id.key handle");
+  }
+  const [runId, runKey] = RESUME.split(".");
+  const path = `/v1/runs/${encodeURIComponent(runId)}`;
+  const response = await fetch(new URL(path, service), {
+    method: "GET",
+    headers: { Accept: "application/json", Authorization: `Bearer ${runKey}` },
+    redirect: "error",
+    signal: AbortSignal.timeout(30000),
+  });
+  const view = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(view?.error?.message ?? `Benchmark service returned HTTP ${response.status}`);
+  }
+  if (!view || typeof view !== "object") {
+    throw new Error("Benchmark service returned an invalid report payload");
+  }
+  const saved = saveBenchmarkReport(view);
+  console.log(`Saved sanitized report: ${saved.jsonPath} and ${saved.mdPath}`);
+  if (view.result && typeof view.result.solved === "number" && typeof view.result.total === "number") {
+    console.log(`solved ${view.result.solved} of ${view.result.total}`);
+  }
+}
+
 try {
-  await (MODE === "check" ? checkEngine() : play());
+  if (MODE === "check") {
+    await checkEngine();
+  } else if (MODE === "fetch") {
+    await fetchReport();
+  } else {
+    await play();
+  }
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

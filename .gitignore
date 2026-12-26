@@ -51,6 +51,7 @@ ms-playwright/
 
 # Benchmark private handles & run outputs
 *.run.json
+*.run.md
 .benchmark-secrets*
 
 # OS & editor files
