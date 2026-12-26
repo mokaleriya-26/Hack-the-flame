@@ -81,6 +81,7 @@ def _build_safe_http(settings: Settings, timeout_seconds: float) -> SafeHttpClie
         max_bytes=settings.max_fetch_bytes,
         max_redirects=settings.max_redirects,
         user_agent=settings.user_agent,
+        sec_user_agent_contact=settings.sec_user_agent_contact,
         allow_private=settings.allow_private_network_urls,
     )
 
@@ -132,6 +133,7 @@ def get_find_service(request: Request) -> FindService:
         multihop_enabled=settings.multihop_enabled,
         multihop_max_subqueries=settings.multihop_max_subqueries,
         multihop_time_budget_seconds=settings.multihop_time_budget_seconds,
+        allow_public_fallback_for_direct_source=settings.allow_public_fallback_for_direct_source,
     )
     weights = RankingWeights(
         relevance=settings.rank_weight_relevance,
@@ -176,7 +178,7 @@ def get_inspect_service(request: Request) -> InspectService:
     )
     return InspectService(
         fetcher=fetcher,
-        extractor=StructuredContentExtractor(),
+        extractor=StructuredContentExtractor(pdf_max_seconds=settings.pdf_max_seconds),
         security_filter=PromptInjectionFilter(),
         page_cache=page_cache,
         version_tracker=_build_version_tracker(settings),
@@ -195,7 +197,7 @@ def get_open_service(request: Request) -> OpenService:
     )
     return OpenService(
         fetcher=fetcher,
-        extractor=StructuredContentExtractor(),
+        extractor=StructuredContentExtractor(pdf_max_seconds=settings.pdf_max_seconds),
         evidence_verifier=DefaultEvidenceVerifier(),
         freshness_checker=DefaultFreshnessChecker(),
         security_filter=PromptInjectionFilter(),

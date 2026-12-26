@@ -22,6 +22,8 @@ _STOPWORDS = frozenset(
     }
 )
 _OFFICIAL_HOST_RE = re.compile(r"(?:\.gov|\.edu|^(?:docs|developers|developer|security|legal|trust)\.)", re.IGNORECASE)
+_EXPERIMENT_TEXT_RE = re.compile(r"\b(?:i|we)\s+(?:ran|tested|benchmarked|measured)\b", re.IGNORECASE)
+_LISTICLE_TEXT_RE = re.compile(r"\b(?:top\s+\d+|best\s+[a-z0-9\s]{1,25}\s+for\s+20\d{2}|ultimate\s+guide|compared\s+by\s+experts)\b", re.IGNORECASE)
 
 
 @dataclass(slots=True)
@@ -185,8 +187,12 @@ class SourceComparator:
                 if fi["lots"] and fj["lots"] and fi["lots"] != fj["lots"] and not (fi["lots"] & fj["lots"]):
                     pair_conflicts.append("lot_id_mismatch")
 
-                # Date conflicts when same topic is asserted
-                if fi["dates"] and fj["dates"] and not (fi["dates"] & fj["dates"]):
+                # Date conflicts when same topic is asserted (skip blog/listicle publish date vs experiment date).
+                is_bench_vs_listicle = (
+                    (bool(_EXPERIMENT_TEXT_RE.search(f"{si.title} {si.text}")) and bool(_LISTICLE_TEXT_RE.search(f"{sj.title} {sj.text}")))
+                    or (bool(_EXPERIMENT_TEXT_RE.search(f"{sj.title} {sj.text}")) and bool(_LISTICLE_TEXT_RE.search(f"{si.title} {si.text}")))
+                )
+                if fi["dates"] and fj["dates"] and not (fi["dates"] & fj["dates"]) and not is_bench_vs_listicle:
                     pair_conflicts.append(
                         f"date({max(fi['dates'])}_vs_{max(fj['dates'])})"
                     )

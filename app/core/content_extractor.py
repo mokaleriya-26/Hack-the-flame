@@ -61,10 +61,12 @@ _STOPWORDS = frozenset(
 
 _BOILERPLATE_HEADING_RE = re.compile(
     r"\b(article\s+sources|sources|references|bibliography|further\s+reading|"
-    r"related\s+(?:articles?|posts?|topics?|links?|reading)|see\s+also|"
+    r"related\s+(?:articles?|posts?|topics?|links?|reading|content)|see\s+also|"
     r"about\s+the\s+author|author\s+bio|share\s+this|table\s+of\s+contents|"
     r"why\s+does\s+it\s+matter|cookie\s+(?:policy|settings)|newsletter|subscribe|"
-    r"follow\s+us|disclaimer|copyright|legal\s+notice\s+footer|more\s+from)\b",
+    r"follow\s+us|disclaimer|copyright|legal\s+notice\s+footer|more\s+from|"
+    r"what\s+next|fine\s+print|we'?re\s+sorry|real\s+learning\s+for|"
+    r"case\s+snapshot|frequently\s+asked\s+questions|recommended\s+reading)\b",
     re.IGNORECASE,
 )
 
@@ -314,7 +316,14 @@ def _extract_table_chunks(table: Tag) -> tuple[str, list[tuple[str, str]]]:
 
     formatted_data = ["| " + " | ".join(r) + " |" for r in data_rows]
     if not formatted_data:
-        return caption, [("", header_prefix)]
+        if len(header_prefix) <= _MAX_TABLE_CHARS_PER_SLICE:
+            return caption, [("", header_prefix)]
+        parts = _split_oversized_text(
+            header_prefix,
+            max_chars=_MAX_SECTION_CHARS,
+            hard_max=_HARD_MAX_SLICE_CHARS,
+        )
+        return caption, [(f"(Part {i})", p) for i, p in enumerate(parts, start=1)]
 
     chunks: list[tuple[str, str]] = []
     current_lines: list[str] = []
@@ -1462,9 +1471,9 @@ class StructuredContentExtractor:
             clean = content.strip()
             if not clean:
                 return
-            # Hard invariant: no individual text slice (sections, cards, replies, reviews, PDFs)
+            # Hard invariant: no individual slice (section, table, chart, RSS, PDF, or card)
             # may exceed `_HARD_MAX_SLICE_CHARS`; split cleanly without discarding text.
-            if kind == "section" and len(clean) > _HARD_MAX_SLICE_CHARS:
+            if len(clean) > _HARD_MAX_SLICE_CHARS:
                 parts = _split_lines_preserving_paragraphs(
                     clean.splitlines(),
                     max_chars=_MAX_SECTION_CHARS,
@@ -1624,16 +1633,39 @@ class StructuredContentExtractor:
                     extracted_element_ids.add(id(el))
                     base_table_title = caption or f"{current_title} (Table)"
                     base_id = str(el.get("id", "")).strip() or f"table-{base_table_title}"
-                    for idx, (row_suffix, md) in enumerate(chunks, start=1):
-                        t_title = f"{base_table_title} {row_suffix}".strip() if row_suffix else base_table_title
-                        t_id = base_id if len(chunks) == 1 else f"{base_id}-c{idx}"
-                        emit_slice(
-                            kind="table",
-                            title=t_title,
-                            id_hint=t_id,
-                            content=md,
-                            provenance="table",
+                    # Detect oversized single-row legacy layout tables (e.g. `cs-idlayout2`) and
+                    # emit them as readable section chunks instead of giant table blobs.
+                    is_layout_blob = (
+                        len(chunks) >= 1
+                        and all(md.count("\n") <= 1 for _, md in chunks)
+                        and sum(len(md) for _, md in chunks) > 1500
+                    )
+                    if is_layout_blob:
+                        raw_layout = _WS_RE.sub(" ", el.get_text(" ", strip=True)).strip()
+                        layout_parts = _split_oversized_text(
+                            raw_layout,
+                            max_chars=_MAX_SECTION_CHARS,
+                            hard_max=_HARD_MAX_SLICE_CHARS,
                         )
+                        for idx, lp in enumerate(layout_parts, start=1):
+                            emit_slice(
+                                kind="section",
+                                title=f"{current_title} (Part {idx})" if len(layout_parts) > 1 else current_title,
+                                id_hint=f"{base_id}-part-{idx}" if len(layout_parts) > 1 else base_id,
+                                content=lp,
+                                provenance="content",
+                            )
+                    else:
+                        for idx, (row_suffix, md) in enumerate(chunks, start=1):
+                            t_title = f"{base_table_title} {row_suffix}".strip() if row_suffix else base_table_title
+                            t_id = base_id if len(chunks) == 1 else f"{base_id}-c{idx}"
+                            emit_slice(
+                                kind="table",
+                                title=t_title,
+                                id_hint=t_id,
+                                content=md,
+                                provenance="table",
+                            )
                 continue
 
             if (
@@ -1832,11 +1864,57 @@ class StructuredContentExtractor:
     ) -> list[ExtractedSlice]:
         if not text:
             return []
+
+        # Detect RSS/Atom XML feeds and split cleanly into bounded item slices (never one giant feed).
+        stripped = text.lstrip()
+        if stripped.startswith("<?xml") or "<rss" in stripped[:300].lower() or "<feed" in stripped[:300].lower():
+            import warnings as _warnings
+            from bs4 import XMLParsedAsHTMLWarning
+
+            with _warnings.catch_warnings():
+                _warnings.simplefilter("ignore", XMLParsedAsHTMLWarning)
+                soup = BeautifulSoup(text, "html.parser")
+            items = soup.find_all(["item", "entry"])
+            if items:
+                rss_slices: list[ExtractedSlice] = []
+                used_ids: set[str] = set()
+                for idx, item in enumerate(items[:100], start=1):
+                    t_el = item.find("title")
+                    title = _WS_RE.sub(" ", t_el.get_text(" ", strip=True)).strip() if t_el else f"Feed Item {idx}"
+                    desc_el = item.find(["description", "summary", "content:encoded", "content"])
+                    raw_desc = desc_el.get_text(" ", strip=True) if desc_el else item.get_text(" ", strip=True)
+                    clean_desc = _WS_RE.sub(" ", raw_desc).strip()
+                    pub_el = item.find(["pubdate", "published", "updated"])
+                    item_date = extract_iso_date(pub_el.get_text(" ", strip=True) if pub_el else "") or extract_iso_date(clean_desc) or doc_date
+                    parts = _split_oversized_text(clean_desc, max_chars=_MAX_SECTION_CHARS, hard_max=_HARD_MAX_SLICE_CHARS)
+                    for p_idx, part in enumerate(parts, start=1):
+                        if not part.strip():
+                            continue
+                        s_title = f"{title[:175]} (Part {p_idx})" if len(parts) > 1 else title[:200]
+                        sid = _make_deterministic_slice_id(
+                            f"item-{idx}-{title[:40]}" + (f"-p{p_idx}" if len(parts) > 1 else ""),
+                            used_ids,
+                            canonical_url=canonical_url,
+                            content_sig=part,
+                        )
+                        rss_slices.append(
+                            ExtractedSlice(
+                                slice_id=sid,
+                                kind="section",
+                                title=s_title,
+                                content=part,
+                                tokens=estimate_tokens(part),
+                                date=item_date,
+                            )
+                        )
+                if rss_slices:
+                    return rss_slices
+
         paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
         if not paragraphs:
             return []
         slices: list[ExtractedSlice] = []
-        used_ids: set[str] = set()
+        used_ids = set()
         chunk: list[str] = []
         chunk_len = 0
         chunk_idx = 1
@@ -1846,19 +1924,27 @@ class StructuredContentExtractor:
             body = "\n\n".join(chunk).strip()
             if not body:
                 return
-            sid = _make_deterministic_slice_id(
-                f"section-{chunk_idx}", used_ids, canonical_url=canonical_url, content_sig=body
-            )
-            slices.append(
-                ExtractedSlice(
-                    slice_id=sid,
-                    kind="section",
-                    title=f"Section {chunk_idx}",
-                    content=body,
-                    tokens=estimate_tokens(body),
-                    date=extract_iso_date(body) or doc_date,
+            parts = _split_oversized_text(
+                body,
+                max_chars=_MAX_SECTION_CHARS,
+                hard_max=_HARD_MAX_SLICE_CHARS,
+            ) if len(body) > _HARD_MAX_SLICE_CHARS else [body]
+            for p_idx, part in enumerate(parts, start=1):
+                label = f"Section {chunk_idx}" + (f" (Part {p_idx})" if len(parts) > 1 else "")
+                hint = f"section-{chunk_idx}" + (f"-part-{p_idx}" if len(parts) > 1 else "")
+                sid = _make_deterministic_slice_id(
+                    hint, used_ids, canonical_url=canonical_url, content_sig=part
                 )
-            )
+                slices.append(
+                    ExtractedSlice(
+                        slice_id=sid,
+                        kind="section",
+                        title=label,
+                        content=part,
+                        tokens=estimate_tokens(part),
+                        date=extract_iso_date(part) or doc_date,
+                    )
+                )
             chunk = []
             chunk_len = 0
             chunk_idx += 1
@@ -1890,7 +1976,10 @@ class StructuredContentExtractor:
 
         q_tokens = _tokenize_for_outline(query)
         q_lower = (query or "").lower()
-        wants_boilerplate = any(w in q_lower for w in ("source", "sources", "reference", "references", "author", "citation"))
+        wants_boilerplate = any(
+            w in q_lower
+            for w in ("source", "sources", "reference", "references", "author", "citation", "faq", "fine print")
+        )
         wants_table = bool(_QUERY_TABLE_RE.search(q_lower))
         wants_recall = bool(_QUERY_RECALL_RE.search(q_lower))
         wants_legal = bool(_QUERY_LEGAL_RE.search(q_lower))

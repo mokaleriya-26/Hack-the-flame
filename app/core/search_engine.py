@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -678,8 +679,35 @@ def _assess_pool_quality(
     return True, "sufficient"
 
 
+def _lacks_role_diversity(
+    deduped: list[CandidateDocument],
+    processed_query: ProcessedQuery,
+) -> bool:
+    """Return True when top results collapse onto a single narrow topic (e.g. pricing-only) for a non-finance role."""
+    if not processed_query.role or not processed_query.expanded_terms or len(deduped) < 2:
+        return False
+    role_l = processed_query.role.lower()
+    if not any(k in role_l for k in ("engineer", "developer", "backend", "software", "architect", "devops", "sre", "security", "infosec", "appsec", "ciso", "compliance")):
+        return False
+    top = deduped[:5]
+    # Detect pricing-only collapse on engineering/security queries.
+    pricing_like = sum(
+        1 for c in top
+        if re.search(r"/(?:pricing|plans|billing|cost)(?:/|$|\?)", (c.url or "").lower())
+        or "pricing" in (c.title or "").lower()
+    )
+    if pricing_like >= max(2, len(top) - 1):
+        # Ensure we don't already have limits/security/isolation docs in the top pool.
+        has_role_hit = any(
+            any(term in f"{c.url} {c.title}".lower() for term in ("limits", "quota", "runtime", "security", "isolation", "sandbox", "advisory", "cve"))
+            for c in top
+        )
+        return not has_role_hit
+    return False
+
+
 class CompositeSearchEngine:
-    """Runs `source.search_url` first, then primary/secondary fallback providers conditionally."""
+    """Runs `source.search_url` (isolated) OR primary/secondary public fallback providers conditionally."""
 
     def __init__(
         self,
@@ -696,6 +724,7 @@ class CompositeSearchEngine:
         multihop_enabled: bool = True,
         multihop_max_subqueries: int = 2,
         multihop_time_budget_seconds: float = 4.0,
+        allow_public_fallback_for_direct_source: bool = False,
     ) -> None:
         self.http_client = http_client
         self.fallback_providers = list(fallback_providers or [])
@@ -709,6 +738,7 @@ class CompositeSearchEngine:
         self.multihop_enabled = multihop_enabled
         self.multihop_max_subqueries = max(0, min(multihop_max_subqueries, 3))
         self.multihop_time_budget_seconds = max(0.5, multihop_time_budget_seconds)
+        self.allow_public_fallback_for_direct_source = allow_public_fallback_for_direct_source
         self.query_planner = LightweightQueryPlanner(max_subqueries=self.multihop_max_subqueries)
 
     @property
@@ -770,7 +800,12 @@ class CompositeSearchEngine:
                     query_param=self.query_param,
                 )
             )
-        providers.extend(self.fallback_providers)
+            # P0.1: Strict isolation — never silently mix public providers into an explicit
+            # `source.search_url` sandbox search unless explicitly opted in.
+            if self.allow_public_fallback_for_direct_source:
+                providers.extend(self.fallback_providers)
+        else:
+            providers.extend(self.fallback_providers)
 
         if not providers:
             raise ServiceError(
@@ -854,6 +889,34 @@ class CompositeSearchEngine:
 
         if not deduped_result:
             deduped_result = deduplicate_candidates(collected, limit=cap)
+
+        # P1.2: Conditional bounded role-aware discovery when primary results collapse onto a
+        # narrow non-role topic (e.g. pricing-only results for engineering/security roles).
+        if (
+            succeeded_any
+            and providers
+            and source is None
+            and not self.enable_role_secondary_search
+            and role_query != base_query
+            and _lacks_role_diversity(deduped_result, processed_query)
+        ):
+            role_targeted = processed_query.search_string(include_role_terms=True, max_role_terms=2)
+            extra_role, role_err = await self._run_provider(
+                providers[0], role_targeted, limit=max(5, min(10, cap // 2)), account=account
+            )
+            if role_err is None and extra_role:
+                for it in extra_role:
+                    it.metadata.setdefault("retrieval_step", "role_diversity")
+                # Interleave so new role-relevant docs aren't pushed past `cap`.
+                interleaved_r: list[CandidateDocument] = []
+                for idx_r in range(max(len(collected), len(extra_role))):
+                    if idx_r < len(collected):
+                        interleaved_r.append(collected[idx_r])
+                    if idx_r < len(extra_role):
+                        interleaved_r.append(extra_role[idx_r])
+                collected = interleaved_r
+                deduped_result = deduplicate_candidates(collected, limit=cap)
+                stop_reason = f"{stop_reason}+role_diversity"
 
         # Bounded gap-driven multi-hop subquery retrieval (runs ONLY for multi-hop plans
         # whose subqueries are not already covered by the primary pool).

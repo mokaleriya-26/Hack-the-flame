@@ -50,7 +50,7 @@ _LABELED_DATE_CUE_RE = re.compile(
 
 # Canonical typed date extraction (label -> normalized type).
 _TYPED_DATE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("effective_date", re.compile(r"\b(?:effective\s+date|effective|takes?\s+effect(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
+    ("effective_date", re.compile(r"\b(?:effective\s+date|effective|with\s+effect\s+from|takes?\s+effect(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
     ("publication_date", re.compile(r"\b(?:publication\s+date|published(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
     ("updated", re.compile(r"\b(?:updated(?:\s+on)?|last\s+updated)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
     ("last_modified", re.compile(r"\b(?:last\s+modified|modified(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
@@ -221,8 +221,14 @@ class DefaultFreshnessChecker:
         ]
         published_candidates = labeled_dates.get("publication_date", [])
 
+        active_amended_dates = [
+            d for d in labeled_dates.get("amended", [])
+            if date.fromisoformat(d) <= today
+        ]
         if active_effective_dates:
             effective_date = max(active_effective_dates)
+        elif active_amended_dates and (not parsed_declared or max(active_amended_dates) > parsed_declared):
+            effective_date = max(active_amended_dates)
         elif parsed_declared:
             effective_date = parsed_declared
         elif published_candidates:

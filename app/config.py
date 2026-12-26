@@ -35,14 +35,17 @@ class Settings(BaseSettings):
     request_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
     search_timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0)
     max_search_candidates: int = Field(default=30, ge=1, le=100)
-    max_fetch_bytes: int = Field(default=2_097_152, ge=1024, le=10_485_760)
+    max_fetch_bytes: int = Field(default=16_777_216, ge=1024, le=33_554_432)
     max_redirects: int = Field(default=5, ge=0, le=10)
     max_pagination_pages: int = Field(default=5, ge=1, le=20)
     search_concurrency: int = Field(default=4, ge=1, le=16)
     allow_private_network_urls: bool = False
     playwright_enabled: bool = False
     playwright_timeout_seconds: float = Field(default=15.0, gt=0.0, le=60.0)
+    pdf_max_seconds: float = Field(default=15.0, gt=0.5, le=60.0)
     user_agent: str = "FlameAgentSearch/0.1 (+https://github.com/mokaleriya-26/Hack-the-flame)"
+    sec_user_agent_contact: str | None = None
+    allow_public_fallback_for_direct_source: bool = False
 
     # Cache & response bounds
     cache_enabled: bool = True

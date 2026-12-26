@@ -91,23 +91,33 @@ class PlaywrightBrowserManager:
             browser = await pw.chromium.launch(headless=True)
             try:
                 context = await browser.new_context(user_agent=self.user_agent)
-                if cookie_str and account and account.login_url:
-                    if url_origin(safe_url) == url_origin(account.login_url):
-                        host = urlparse(safe_url).hostname or ""
+                parsed_safe = urlparse(safe_url)
+                if cookie_str:
+                    # If login_url is omitted, bind cookies strictly to the exact initially requested origin.
+                    allowed_origin = (
+                        url_origin(account.login_url.strip())
+                        if (account and account.login_url and account.login_url.strip())
+                        else url_origin(safe_url)
+                    )
+                    if url_origin(safe_url) == allowed_origin and not any(ch in cookie_str for ch in ("\r", "\n", "\x00")):
+                        origin_cookie_url = f"{parsed_safe.scheme}://{parsed_safe.netloc}/"
                         cookies = []
                         for part in cookie_str.split(";"):
                             if "=" not in part:
                                 continue
                             name, val = part.split("=", 1)
-                            if name.strip():
-                                cookies.append(
-                                    {
-                                        "name": name.strip(),
-                                        "value": val.strip(),
-                                        "domain": host,
-                                        "path": "/",
-                                    }
-                                )
+                            clean_name = name.strip()
+                            if not clean_name or any(c.isspace() for c in clean_name):
+                                continue
+                            cookies.append(
+                                {
+                                    "name": clean_name,
+                                    "value": val.strip(),
+                                    "url": origin_cookie_url,
+                                    "secure": parsed_safe.scheme.lower() == "https",
+                                    "sameSite": "Lax",
+                                }
+                            )
                         if cookies:
                             await context.add_cookies(cookies)
 

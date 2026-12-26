@@ -210,16 +210,22 @@ def test_composite_search_engine_fallback_missing_and_all_failed() -> None:
     assert exc_info.value.status_code == 501
     assert exc_info.value.code == "unsupported"
 
-    # 2. Primary fails -> falls back to Brave provider cleanly
+    # 2. P0.1: Explicit `source.search_url` stays strictly isolated — failure MUST NOT leak to public Brave.
     fallback_engine = CompositeSearchEngine(
         http_client=http,
         fallback_providers=[BraveSearchProvider("fake-key", http)],
     )
-    items = asyncio.run(
-        fallback_engine.search(pq, source=SourceHint(search_url="https://primary.example.org/search"))
-    )
-    assert len(items) == 1
-    assert items[0].origin == "brave"
+    with pytest.raises(ServiceError) as iso_exc:
+        asyncio.run(
+            fallback_engine.search(pq, source=SourceHint(search_url="https://primary.example.org/search"))
+        )
+    assert iso_exc.value.status_code == 502
+    assert iso_exc.value.code == "internal"
+
+    # 2b. Without `source.search_url`, public Brave fallback still works normally.
+    public_items = asyncio.run(fallback_engine.search(pq))
+    assert len(public_items) == 1
+    assert public_items[0].origin == "brave"
 
     # 3. Primary times out and no fallback -> transparent 502 internal error
     with pytest.raises(ServiceError) as timeout_exc:

@@ -149,6 +149,37 @@ def validate_public_url(
     return cleaned
 
 
+def _sanitize_cookie_header(cookie: str | None) -> str | None:
+    """Validate a Cookie header string and reject malformed/control-character payloads."""
+    if not cookie or not cookie.strip():
+        return None
+    raw = cookie.strip()
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise UnsafeURLError("Malformed cookie header rejected.")
+    valid_pairs: list[str] = []
+    for part in raw.split(";"):
+        piece = part.strip()
+        if not piece:
+            continue
+        if "=" not in piece:
+            continue
+        name, val = piece.split("=", 1)
+        name = name.strip()
+        if not name or any(c.isspace() for c in name):
+            continue
+        valid_pairs.append(f"{name}={val.strip()}")
+    return "; ".join(valid_pairs) if valid_pairs else None
+
+
+def build_domain_user_agent(default_ua: str, url: str, sec_contact: str | None = None) -> str:
+    """Return a compliant User-Agent (includes operator contact for `sec.gov` when configured)."""
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
+    if (host == "sec.gov" or host.endswith(".sec.gov")) and sec_contact and sec_contact.strip():
+        contact = sec_contact.strip().replace("\r", "").replace("\n", "")
+        return f"FlameAgentSearch/0.1 ({contact})"
+    return default_ua
+
+
 class SafeHttpClient:
     """Async HTTP client with SSRF guards, manual redirect validation, and byte caps."""
 
@@ -156,9 +187,10 @@ class SafeHttpClient:
         self,
         *,
         timeout_seconds: float = 10.0,
-        max_bytes: int = 2_097_152,
+        max_bytes: int = 16_777_216,
         max_redirects: int = 5,
         user_agent: str = "FlameAgentSearch/0.1",
+        sec_user_agent_contact: str | None = None,
         allow_private: bool = False,
         resolve_dns: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -167,6 +199,7 @@ class SafeHttpClient:
         self.max_bytes = max_bytes
         self.max_redirects = max_redirects
         self.user_agent = user_agent
+        self.sec_user_agent_contact = sec_user_agent_contact
         self.allow_private = allow_private
         self.resolve_dns = resolve_dns
         self._transport = transport
@@ -204,13 +237,24 @@ class SafeHttpClient:
         )
         timeout = timeout_seconds if timeout_seconds is not None else self.timeout_seconds
         req_headers = dict(headers or {})
-        allowed_origin = url_origin(cookie_allowed_origin) if cookie_allowed_origin else None
+        clean_cookie = _sanitize_cookie_header(cookie)
+        # If login_url is omitted, bind cookie strictly to the exact initially requested origin.
+        if cookie_allowed_origin and cookie_allowed_origin.strip():
+            allowed_origin = url_origin(cookie_allowed_origin.strip())
+        elif clean_cookie:
+            allowed_origin = url_origin(current_url)
+        else:
+            allowed_origin = None
 
         async with self._build_client(timeout) as client:
             for redirect_count in range(self.max_redirects + 1):
                 hop_headers = dict(req_headers)
-                if cookie and allowed_origin and url_origin(current_url) == allowed_origin:
-                    hop_headers["Cookie"] = cookie
+                hop_headers.setdefault(
+                    "User-Agent",
+                    build_domain_user_agent(self.user_agent, current_url, self.sec_user_agent_contact),
+                )
+                if clean_cookie and allowed_origin and url_origin(current_url) == allowed_origin:
+                    hop_headers["Cookie"] = clean_cookie
 
                 req_method = method if redirect_count == 0 else "GET"
                 req_params = params if redirect_count == 0 else None

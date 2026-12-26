@@ -36,9 +36,23 @@ _FORUM_UGC_RE = re.compile(
 )
 _STANDARDS_DOMAIN_RE = re.compile(
     r"(?:^|\.)(?:rfc-editor\.org|w3\.org|ietf\.org|iso\.org|ieee\.org|"
-    r"nist\.gov|ecfr\.gov|sec\.gov|cve\.org|mitre\.org|federalregister\.gov|congress\.gov)$",
+    r"nist\.gov|ecfr\.gov|sec\.gov|cve\.org|mitre\.org|federalregister\.gov|congress\.gov|"
+    r"peps\.python\.org|docs\.python\.org|aclanthology\.org|nobelprize\.org|"
+    r"olympics\.com|fifa\.com|statcan\.gc\.ca|census\.gov|supremecourt\.gov|"
+    r"law\.cornell\.edu|oyez\.org|iana\.org|postgresql\.org|djangoproject\.com|"
+    r"go\.dev|ruby-lang\.org|sqlite\.org|developers\.cloudflare\.com)$",
     re.IGNORECASE,
 )
+_LOW_VALUE_SOCIAL_DOMAINS = frozenset({"facebook.com", "instagram.com", "threads.com", "threads.net"})
+_LOW_VALUE_HOMEWORK_DOMAINS = frozenset({"chegg.com", "numerade.com", "brainly.com", "askfilo.com", "study.com"})
+_MIRROR_AGGREGATOR_DOMAINS = frozenset(
+    {"nina.az", "grokipedia.com", "whereig.com", "fandom.com", "unanswered.io", "rfc.dk", "sqlite.p2hp.com"}
+)
+_FEED_PATH_RE = re.compile(r"(?:/feed/?$|/rss(?:\.xml)?/?$|/atom\.xml/?$)", re.IGNORECASE)
+_STAGING_HOST_RE = re.compile(r"(?:\.preview\.|^wasm-testing\.|^staging\.|^dev-preview\.)", re.IGNORECASE)
+_DRAFT_PATH_RE = re.compile(r"/(?:draft|staging|preview)/", re.IGNORECASE)
+_VIDEO_WATCH_RE = re.compile(r"(?:^|\.)youtube\.com$", re.IGNORECASE)
+_SUPREME_DOCKET_PATH_RE = re.compile(r"/docketpdf/", re.IGNORECASE)
 _OFFICIAL_MULTI_SLD = frozenset({"co", "gov", "ac", "org", "edu", "net", "ne", "or", "go", "com"})
 _SHORTENER_DOMAINS = frozenset(
     {
@@ -91,6 +105,7 @@ AuthenticityKind = Literal[
     "wrapper",
     "lookalike_suspicious",
     "shortener",
+    "low_value",
 ]
 
 
@@ -149,6 +164,82 @@ def analyze_source_authenticity(
             is_suspicious=True,
             trust_delta=-0.18,
             reasons=["Shortened URL obscures canonical destination domain."],
+        )
+
+    # 1b. Generic low-value / login-gated social, video watch, homework paywall, or RSS feed URLs.
+    if reg in _LOW_VALUE_SOCIAL_DOMAINS or host in _LOW_VALUE_SOCIAL_DOMAINS:
+        return SourceAuthenticity(
+            kind="low_value",
+            registrable_domain=reg,
+            subdomain=sub,
+            is_canonical_official=False,
+            is_suspicious=True,
+            trust_delta=-0.20,
+            reasons=["Login-gated social media post; insufficient standalone evidence."],
+        )
+    if reg in _LOW_VALUE_HOMEWORK_DOMAINS or host in _LOW_VALUE_HOMEWORK_DOMAINS:
+        return SourceAuthenticity(
+            kind="low_value",
+            registrable_domain=reg,
+            subdomain=sub,
+            is_canonical_official=False,
+            is_suspicious=True,
+            trust_delta=-0.20,
+            reasons=["Paywalled homework Q&A site; prefer primary sources."],
+        )
+    if (_VIDEO_WATCH_RE.search(host) and path_lower.startswith("/watch")) or host == "youtu.be":
+        return SourceAuthenticity(
+            kind="low_value",
+            registrable_domain=reg,
+            subdomain=sub,
+            is_canonical_official=False,
+            is_suspicious=True,
+            trust_delta=-0.18,
+            reasons=["Video watch page rarely provides extractable primary text."],
+        )
+    if _FEED_PATH_RE.search(path_lower):
+        return SourceAuthenticity(
+            kind="low_value",
+            registrable_domain=reg,
+            subdomain=sub,
+            is_canonical_official=False,
+            is_suspicious=True,
+            trust_delta=-0.15,
+            reasons=["Syndication RSS/XML feed rather than a focused article."],
+        )
+
+    # 1c. Staging/preview/draft documentation hosts and known mirror aggregators.
+    if _STAGING_HOST_RE.search(host) or _DRAFT_PATH_RE.search(path_lower):
+        return SourceAuthenticity(
+            kind="mirror",
+            registrable_domain=reg,
+            subdomain=sub,
+            is_canonical_official=False,
+            is_suspicious=True,
+            trust_delta=-0.12,
+            reasons=["Staging, preview, or draft documentation host."],
+        )
+    if reg in _MIRROR_AGGREGATOR_DOMAINS or host in _MIRROR_AGGREGATOR_DOMAINS:
+        return SourceAuthenticity(
+            kind="mirror",
+            registrable_domain=reg,
+            subdomain=sub,
+            is_canonical_official=False,
+            is_suspicious=False,
+            trust_delta=-0.10,
+            reasons=["Third-party mirror or aggregator; prefer canonical primary source."],
+        )
+
+    # 1d. Supreme Court docket filings are party briefs, not judicial opinions.
+    if reg == "supremecourt.gov" and _SUPREME_DOCKET_PATH_RE.search(path_lower):
+        return SourceAuthenticity(
+            kind="secondary_legit",
+            registrable_domain=reg,
+            subdomain=sub,
+            is_canonical_official=False,
+            is_suspicious=False,
+            trust_delta=-0.06,
+            reasons=["Court docket filing/brief rather than the court's opinion."],
         )
 
     # 2. Exact canonical official host check (must be exact suffix, never embedded in another domain).
@@ -317,7 +408,7 @@ class TrustScorer:
             reasons.append("Served over unencrypted HTTP.")
             signals += 1
 
-        if auth.kind in {"lookalike_suspicious", "wrapper", "shortener", "mirror"}:
+        if auth.kind in {"lookalike_suspicious", "wrapper", "shortener", "mirror", "low_value"}:
             score += auth.trust_delta
             reasons.extend(auth.reasons)
             signals += 1
@@ -345,7 +436,7 @@ class TrustScorer:
             score += 0.03
             reasons.append("Organization domain (.org); verify content directly.")
 
-        if auth.kind not in {"lookalike_suspicious", "wrapper", "shortener"} and _DOCS_PATH_RE.search(path):
+        if auth.kind not in {"lookalike_suspicious", "wrapper", "shortener", "low_value"} and _DOCS_PATH_RE.search(path):
             score += 0.07
             reasons.append("URL path indicates documentation, specification, legal, or research content.")
             signals += 1
