@@ -1,4 +1,4 @@
-"""Document date extraction and temporal/freshness evaluation."""
+"""Document date extraction, typed date-label detection, and temporal freshness evaluation."""
 
 from __future__ import annotations
 
@@ -36,15 +36,31 @@ _MDY_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _SUPERCEDE_CUE_RE = re.compile(
-    r"\b(superseded|amended|repealed|suspended|effective|replaced\s+by|archived|deprecated|outdated)\b",
+    r"\b(superseded|amended|repealed|suspended|effective|replaced\s+by|archived|deprecated|outdated|expired)\b",
     re.IGNORECASE,
 )
 _LABELED_DATE_CUE_RE = re.compile(
-    r"\b(effective\s+date|takes?\s+effect|updated(?:\s+on)?|published(?:\s+on)?|"
-    r"announced(?:\s+on)?|amended(?:\s+on)?|superseded(?:\s+on|\s+by)?|"
-    r"repealed(?:\s+on)?|suspended(?:\s+on)?)\b",
+    r"\b(publication\s+date|effective\s+date|takes?\s+effect|last\s+modified|"
+    r"updated(?:\s+on)?|published(?:\s+on)?|announced(?:\s+on)?|"
+    r"amended(?:\s+on)?|superseded(?:\s+on|\s+by)?|repealed(?:\s+on)?|"
+    r"suspended(?:\s+on)?|expired(?:\s+on)?|deadline)\b",
     re.IGNORECASE,
 )
+
+# Canonical typed date extraction (label -> normalized type).
+_TYPED_DATE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("effective_date", re.compile(r"\b(?:effective\s+date|effective|takes?\s+effect(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
+    ("publication_date", re.compile(r"\b(?:publication\s+date|published(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
+    ("updated", re.compile(r"\b(?:updated(?:\s+on)?|last\s+updated)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
+    ("last_modified", re.compile(r"\b(?:last\s+modified|modified(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
+    ("amended", re.compile(r"\b(?:amended(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
+    ("superseded", re.compile(r"\b(?:superseded(?:\s+on|\s+by)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
+    ("suspended", re.compile(r"\b(?:suspended(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
+    ("repealed", re.compile(r"\b(?:repealed(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
+    ("expired", re.compile(r"\b(?:expired(?:\s+on)?|expires?(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
+    ("announced", re.compile(r"\b(?:announced(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
+    ("deadline", re.compile(r"\b(?:deadline(?:\s+is|\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
+]
 
 
 def detect_date_labels(text: str | None) -> list[str]:
@@ -59,6 +75,21 @@ def detect_date_labels(text: str | None) -> list[str]:
             seen.add(norm)
             labels.append(norm)
     return labels
+
+
+def extract_labeled_dates(text: str | None) -> dict[str, list[str]]:
+    """Extract ISO dates grouped by semantic date role (e.g., `effective_date`, `amended`)."""
+    if not text:
+        return {}
+    grouped: dict[str, list[str]] = {}
+    for label, pattern in _TYPED_DATE_PATTERNS:
+        for snippet in pattern.findall(text):
+            iso = extract_iso_date(snippet)
+            if iso:
+                bucket = grouped.setdefault(label, [])
+                if iso not in bucket:
+                    bucket.append(iso)
+    return grouped
 
 
 def _safe_date(year: int, month: int, day: int) -> date | None:
@@ -114,13 +145,16 @@ def extract_iso_date(text: str | None) -> str | None:
 
 @dataclass(slots=True)
 class FreshnessAssessment:
-    """Date, staleness, and normalized freshness score for a source or slice."""
+    """Date, temporal label metadata, staleness, and normalized freshness score."""
 
     effective_date: str | None = None  # YYYY-MM-DD
     is_outdated: bool = False
     freshness_score: float = 0.5
     contradictory_dates: bool = False
     reason: str = "No publication date available."
+    date_labels: list[str] = field(default_factory=list)
+    labeled_dates: dict[str, list[str]] = field(default_factory=dict)
+    status_flags: list[str] = field(default_factory=list)
     warnings: list[WarningItem] = field(default_factory=list)
 
 
@@ -139,7 +173,7 @@ class FreshnessChecker(Protocol):
 
 
 class DefaultFreshnessChecker:
-    """Explainable freshness scorer distinguishing published dates from retrieval time."""
+    """Explainable temporal freshness scorer integrating typed date-label detection."""
 
     def assess(
         self,
@@ -155,23 +189,80 @@ class DefaultFreshnessChecker:
         today = reference_date or datetime.now(timezone.utc).date()
         warnings: list[WarningItem] = []
 
+        date_labels = detect_date_labels(content)
+        labeled_dates = extract_labeled_dates(content)
+        status_flags: list[str] = []
+        for flag in ("superseded", "suspended", "repealed", "expired", "amended"):
+            if flag in labeled_dates or any(flag in lbl for lbl in date_labels):
+                status_flags.append(flag)
+
         parsed_declared = extract_iso_date(declared_date)
         parsed_modified = extract_iso_date(last_modified)
         parsed_content = extract_iso_date(content)
 
-        # Prefer explicit publication date over HTTP Last-Modified over prose extraction.
-        # Never substitute today's retrieval timestamp for a missing publication date.
-        effective_date = parsed_declared or parsed_modified or parsed_content
-        contradictory = bool(
-            parsed_declared and parsed_content and parsed_declared != parsed_content
-        )
-        has_supersede_cue = bool(_SUPERCEDE_CUE_RE.search(content or ""))
+        # Select the best authoritative date without letting a future announcement
+        # overwrite an active effective date or fabricating a missing date.
+        active_effective_dates = [
+            d for d in labeled_dates.get("effective_date", [])
+            if date.fromisoformat(d) <= today
+        ]
+        future_effective_dates = [
+            d for d in labeled_dates.get("effective_date", [])
+            if date.fromisoformat(d) > today
+        ]
+        published_candidates = labeled_dates.get("publication_date", [])
 
-        if contradictory:
+        if active_effective_dates:
+            effective_date = max(active_effective_dates)
+        elif parsed_declared:
+            effective_date = parsed_declared
+        elif published_candidates:
+            effective_date = max(published_candidates)
+        elif labeled_dates.get("amended"):
+            effective_date = max(labeled_dates["amended"])
+        elif parsed_modified:
+            effective_date = parsed_modified
+        elif future_effective_dates:
+            effective_date = min(future_effective_dates)
+        else:
+            effective_date = parsed_content
+
+        # Check contradiction specifically between declared metadata and labeled pub/effective date.
+        contradictory = False
+        if parsed_declared and active_effective_dates and parsed_declared not in active_effective_dates:
+            contradictory = True
+            warnings.append(
+                WarningItem(
+                    code="other",
+                    detail=(
+                        f"Publication metadata date ({parsed_declared}) differs from effective date "
+                        f"({max(active_effective_dates)})."
+                    )[:300],
+                )
+            )
+        elif parsed_declared and parsed_content and parsed_declared != parsed_content and not future_effective_dates:
+            contradictory = True
             warnings.append(
                 WarningItem(
                     code="other",
                     detail=f"Source metadata date ({parsed_declared}) differs from text date ({parsed_content}).",
+                )
+            )
+
+        if future_effective_dates:
+            warnings.append(
+                WarningItem(
+                    code="other",
+                    detail=f"References future effective date ({min(future_effective_dates)}); verify currently active rule."[:300],
+                )
+            )
+
+        has_supersede_cue = bool(_SUPERCEDE_CUE_RE.search(content or ""))
+        if any(f in status_flags for f in ("superseded", "repealed", "expired")):
+            warnings.append(
+                WarningItem(
+                    code="outdated",
+                    detail=f"Text includes temporal status cue(s): {', '.join(status_flags)}."[:300],
                 )
             )
 
@@ -181,30 +272,31 @@ class DefaultFreshnessChecker:
                 score = 0.55
             return FreshnessAssessment(
                 effective_date=None,
-                is_outdated=False,
+                is_outdated=any(f in status_flags for f in ("superseded", "repealed", "expired")),
                 freshness_score=score,
                 contradictory_dates=contradictory,
                 reason="Publication date unavailable (not fabricated).",
+                date_labels=date_labels,
+                labeled_dates=labeled_dates,
+                status_flags=status_flags,
                 warnings=warnings,
             )
 
         doc_date = date.fromisoformat(effective_date)
         age_days = (today - doc_date).days
-        is_outdated = False
+        is_outdated = any(f in status_flags for f in ("superseded", "repealed", "expired"))
 
         if age_days < 0:
-            # Future effective date (e.g., scheduled amendment)
             score = 0.85 if not is_historical else 0.65
             reason = f"References future effective date {effective_date}."
         elif max_age_days is not None:
-            if age_days <= max_age_days:
-                # Linearly reward recency within the requested window [0.75..1.0].
+            if age_days <= max_age_days and not is_outdated:
                 ratio = age_days / max(max_age_days, 1)
                 score = round(1.0 - 0.25 * ratio, 4)
                 reason = f"Within requested {max_age_days}-day freshness window ({effective_date})."
             else:
                 is_outdated = True
-                overshoot = min(1.0, (age_days - max_age_days) / max(max_age_days, 30))
+                overshoot = min(1.0, max(0, age_days - max_age_days) / max(max_age_days, 30))
                 score = round(max(0.05, 0.35 - 0.30 * overshoot), 4)
                 reason = f"Older than requested {max_age_days}-day window ({effective_date}, {age_days}d old)."
                 warnings.append(
@@ -240,8 +332,13 @@ class DefaultFreshnessChecker:
                 score = 0.40
             reason = f"Dated {effective_date}."
 
-        if has_supersede_cue and not parsed_declared and parsed_modified:
-            # Guard against legal/regulatory pages seeming "current" just from crawl/Last-Modified.
+        if any(f in status_flags for f in ("superseded", "repealed", "expired")):
+            score = min(score, 0.30)
+            reason = f"Marked with status ({', '.join(status_flags)}); active date {effective_date}."
+        elif "suspended" in status_flags:
+            score = min(score, 0.60)
+            reason = f"Mentions suspension; verify active provision as of {effective_date}."
+        elif has_supersede_cue and not parsed_declared and not active_effective_dates and parsed_modified:
             score = min(score, 0.55)
             reason = f"Modified header {effective_date}, but text mentions amendment/suspension cues."
 
@@ -251,5 +348,8 @@ class DefaultFreshnessChecker:
             freshness_score=round(max(0.0, min(1.0, score)), 4),
             contradictory_dates=contradictory,
             reason=reason,
+            date_labels=date_labels,
+            labeled_dates=labeled_dates,
+            status_flags=status_flags,
             warnings=warnings,
         )

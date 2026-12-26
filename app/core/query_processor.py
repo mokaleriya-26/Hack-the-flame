@@ -10,7 +10,7 @@ _WS_RE = re.compile(r"\s+")
 _QUOTED_PHRASE_RE = re.compile(r'"([^"]+)"|\'([^\']+)\'')
 _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 _YEAR_RE = re.compile(r"\b(1[89]\d{2}|20\d{2}|21\d{2})\b")
-_ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})(?=$|[^\d])")
 _LEGAL_CASE_RE = re.compile(r"\b([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)*\s+v\.\s+[A-Z][A-Za-z]+)\b")
 _CAPITALIZED_ENTITY_RE = re.compile(r"\b([A-Z][a-zA-Z0-9]+(?:\s+[A-Z][a-zA-Z0-9]+)+)\b")
 

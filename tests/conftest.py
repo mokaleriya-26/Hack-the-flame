@@ -17,6 +17,7 @@ from app.main import create_app
 @pytest.fixture()
 def test_settings(tmp_path: Path) -> Settings:
     return Settings(
+        _env_file=None,  # keep offline tests isolated from local .env keys
         app_env="test",
         data_dir=tmp_path / "data",
         log_dir=tmp_path / "logs",

@@ -32,6 +32,11 @@ _MEASURED_EVIDENCE_RE = re.compile(
     r"\d+(?:\.\d+)?\s*(?:ms|sec|jobs?/day|jobs?/s|ops/s|req/s|rps|qps|mb|gb))\b",
     re.IGNORECASE,
 )
+_UNSUBSTANTIATED_HYPE_METRIC_RE = re.compile(
+    r"\b(?:\d{2,4}x\s+(?:faster|better|cheaper|quicker|more\s+powerful)|"
+    r"99\.99\d*%\s+guaranteed|zero\s+latency\s+guaranteed|infinite\s+scale)\b",
+    re.IGNORECASE,
+)
 _EXCESSIVE_PUNCT_RE = re.compile(r"[!?]{3,}")
 _SUSPICIOUS_QUERY_RE = re.compile(r"(aff(?:iliate)?_id=|click_id=|subid=|coupon=|redirect=)", re.IGNORECASE)
 
@@ -92,6 +97,12 @@ class SpamDetector:
         if listicle_hits and len(_MEASURED_EVIDENCE_RE.findall(combined)) < 2:
             score += min(0.28, 0.14 * len({h.lower() for h in listicle_hits}))
             signals.append("generic_listicle")
+
+        # 3c. Unsubstantiated hype metrics without real methodology/measurements
+        hype_hits = _UNSUBSTANTIATED_HYPE_METRIC_RE.findall(combined)
+        if hype_hits and len(_MEASURED_EVIDENCE_RE.findall(combined)) < 2:
+            score += min(0.24, 0.14 * len({h.lower() for h in hype_hits}))
+            signals.append("unsubstantiated_metrics")
 
         # 4. Affiliate-heavy wording
         affiliate_hits = _AFFILIATE_RE.findall(combined)

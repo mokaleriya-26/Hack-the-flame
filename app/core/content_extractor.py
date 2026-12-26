@@ -21,7 +21,11 @@ from app.api.schemas import (
 )
 from app.core.freshness_checker import extract_iso_date
 from app.core.ranking_engine import BM25Scorer
-from app.core.security_filter import detect_injection_labels, is_hidden_html_style
+from app.core.security_filter import (
+    detect_injection_labels,
+    inspect_suspicious_links_in_html,
+    is_hidden_html_style,
+)
 from app.core.webpage_fetcher import FetchedPage
 from app.utils.limits import estimate_tokens
 from app.utils.url_utils import normalize_url
@@ -88,6 +92,10 @@ _NOTICE_CLASS_RE = re.compile(r"(?:^|[\s_-])(?:recall|safety-notice|notice|advis
 _QUERY_QUANT_RE = re.compile(
     r"\b(price|pricing|cost|fee|plan|paid|charge|billing|monthly|overage|limit|limits|"
     r"memory|cpu|timeout|quota|benchmark|measured|throughput|latency|queue|jobs|performance|compare)\b",
+    re.IGNORECASE,
+)
+_LEGAL_HOLDING_HEADING_RE = re.compile(
+    r"\b(?:holding|discussion|analysis|opinion|disposition|judgment|conclusion|ruling|syllabus)\b",
     re.IGNORECASE,
 )
 _QUERY_LEGAL_RE = re.compile(
@@ -998,6 +1006,19 @@ class StructuredContentExtractor:
             seen_content_hashes=seen_hashes,
         )
 
+        suspicious_links = inspect_suspicious_links_in_html(html)
+        if suspicious_links:
+            warnings.append(
+                WarningItem(
+                    code="injection" if any(f in suspicious_links for f in ("unsafe_scheme", "hidden_anchor", "unsafe_redirect_target")) else "other",
+                    detail=(
+                        "Suspicious link pattern(s) detected in HTML ("
+                        + ", ".join(suspicious_links[:4])
+                        + "); do not follow blindly."
+                    )[:300],
+                )
+            )
+
         extra_pages: list[tuple[str, bytes]] = list(getattr(page, "extra_pages", []) or [])
         if extra_pages:
             for idx, (extra_url, extra_body) in enumerate(extra_pages, start=2):
@@ -1140,6 +1161,7 @@ class StructuredContentExtractor:
         wants_boilerplate = any(w in q_lower for w in ("source", "sources", "reference", "references", "author", "citation"))
         wants_table = bool(_QUERY_TABLE_RE.search(q_lower))
         wants_recall = bool(_QUERY_RECALL_RE.search(q_lower))
+        wants_legal = bool(_QUERY_LEGAL_RE.search(q_lower))
 
         corpus = [
             _tokenize_for_outline(f"{s.title} {s.title} {s.content[:5000]}")
@@ -1174,6 +1196,9 @@ class StructuredContentExtractor:
                     provenance_adj += 2.5
                 elif s.provenance == "review":
                     provenance_adj -= 2.0
+
+            elif wants_legal and has_relevance and _LEGAL_HOLDING_HEADING_RE.search(s.title):
+                provenance_adj += 1.3
 
             # Demote generic boilerplate headings (unless query explicitly asks for them).
             boilerplate_pen = 0.0

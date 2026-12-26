@@ -569,7 +569,15 @@ class CompositeSearchEngine:
                     extra, _ = await self._run_provider(
                         provider, role_query, limit=role_limit, account=account
                     )
-                    collected.extend(extra)
+                    # Interleave base and role-expanded candidates so role-specific
+                    # pages aren't truncated off the tail when deduplicating to `cap`.
+                    interleaved: list[CandidateDocument] = []
+                    for idx in range(max(len(items), len(extra))):
+                        if idx < len(items):
+                            interleaved.append(items[idx])
+                        if idx < len(extra):
+                            interleaved.append(extra[idx])
+                    collected = collected[: len(collected) - len(items)] + interleaved
             else:
                 items, err = await self._run_provider(provider, base_query, limit=cap, account=account)
                 if err is None:

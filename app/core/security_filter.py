@@ -5,6 +5,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from typing import Protocol
+from urllib.parse import parse_qs, urlparse
+
+from bs4 import BeautifulSoup, Tag
 
 from app.api.schemas import WarningItem
 
@@ -94,6 +97,82 @@ class SecurityFilter(Protocol):
     def scan(self, content: str, source_url: str | None = None) -> SecurityScanResult:
         """Inspect content for prompt-injection attempts and return warnings."""
         ...
+
+
+_SUSPICIOUS_URL_SCHEME_RE = re.compile(r"^\s*(?:javascript|data|vbscript|file)\s*:", re.IGNORECASE)
+_PHISHING_HOST_RE = re.compile(
+    r"(?:login|signin|verify|account|security|auth)[-_](?:check|verify|update|confirm|portal|secure)\.",
+    re.IGNORECASE,
+)
+_REDIRECT_PARAM_KEYS = frozenset({"redirect", "redirect_url", "next", "url", "target", "goto", "dest", "continue"})
+
+
+def inspect_suspicious_url(url: str) -> list[str]:
+    """Return security-risk labels for a URL without flagging ordinary external links."""
+    if not url or not url.strip():
+        return []
+    raw = url.strip()
+    flags: list[str] = []
+
+    if _SUSPICIOUS_URL_SCHEME_RE.match(raw):
+        flags.append("unsafe_scheme")
+        return flags
+
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return ["malformed_url"]
+
+    if parsed.scheme and parsed.scheme.lower() not in {"http", "https"}:
+        flags.append("unsupported_scheme")
+        return flags
+    if not parsed.scheme and raw.startswith("//"):
+        parsed = urlparse(f"https:{raw}")
+
+    if parsed.username is not None or parsed.password is not None:
+        flags.append("embedded_credentials")
+
+    host = (parsed.hostname or "").lower()
+    if host in {"localhost", "127.0.0.1", "0.0.0.0", "169.254.169.254", "metadata.google.internal"}:
+        flags.append("unsafe_internal_host")
+    if _PHISHING_HOST_RE.search(host):
+        flags.append("phishing_pattern")
+
+    if parsed.query:
+        params = parse_qs(parsed.query, keep_blank_values=False)
+        for key, values in params.items():
+            if key.lower() not in _REDIRECT_PARAM_KEYS:
+                continue
+            for val in values:
+                low = val.strip().lower()
+                if _SUSPICIOUS_URL_SCHEME_RE.match(low) or "127.0.0.1" in low or "localhost" in low or "169.254.169.254" in low:
+                    flags.append("unsafe_redirect_target")
+                    break
+
+    return list(dict.fromkeys(flags))
+
+
+def inspect_suspicious_links_in_html(html: str) -> list[str]:
+    """Scan HTML anchors for unsafe schemes, phishing URLs, unsafe redirects, or hidden links."""
+    if not html:
+        return []
+    soup = BeautifulSoup(html, "html.parser")
+    findings: list[str] = []
+    for anchor in soup.find_all("a", href=True):
+        if not isinstance(anchor, Tag):
+            continue
+        href = str(anchor.get("href", "")).strip()
+        flags = inspect_suspicious_url(href)
+        style = str(anchor.get("style", ""))
+        is_hidden = (
+            anchor.has_attr("hidden")
+            or str(anchor.get("aria-hidden", "")).lower() == "true"
+            or is_hidden_html_style(style)
+        )
+        if is_hidden and href and not href.startswith("#"):
+            findings.append("hidden_anchor")
+        findings.extend(flags)
+    return list(dict.fromkeys(findings))
 
 
 class PromptInjectionFilter:

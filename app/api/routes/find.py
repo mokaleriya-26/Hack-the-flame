@@ -17,7 +17,7 @@ router = APIRouter(tags=["agent-search"])
     responses={
         400: {"model": ErrorResponse, "description": "Invalid request payload."},
         500: {"model": ErrorResponse, "description": "Internal or size-limit error."},
-        501: {"model": ErrorResponse, "description": "Not yet implemented (Phase 2 placeholder)."},
+        501: {"model": ErrorResponse, "description": "No search provider configured (supply source.search_url or env fallback)."},
     },
     summary="Discover and rank relevant web sources (agent-search/1)",
     description=(

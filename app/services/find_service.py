@@ -8,6 +8,8 @@ from app.api.schemas import FindRequest, FindResponse, FindResult
 from app.core.query_processor import QueryProcessor, SmartQueryProcessor
 from app.core.ranking_engine import RankingEngine
 from app.core.search_engine import SearchEngine
+from app.core.security_filter import SecurityFilter, inspect_suspicious_url
+from app.core.source_comparator import ComparableSource, SourceComparator
 from app.services.exceptions import NotImplementedServiceError, ServiceError
 from app.utils.cache import SQLiteSearchCache, build_find_cache_key
 from app.utils.limits import fits_byte_limit
@@ -15,8 +17,15 @@ from app.utils.limits import fits_byte_limit
 logger = logging.getLogger("flame.services.find")
 
 
+def _append_note(why: str, note: str, max_len: int = 300) -> str:
+    if not note or note.lower() in why.lower():
+        return why[:max_len]
+    combined = f"{why.rstrip()} {note}".strip()
+    return combined[:max_len]
+
+
 class FindService:
-    """Orchestrates query processing, caching, source discovery, and ranking."""
+    """Orchestrates query processing, caching, discovery, comparison, security scan, and ranking."""
 
     def __init__(
         self,
@@ -24,6 +33,8 @@ class FindService:
         search_engine: SearchEngine | None = None,
         ranking_engine: RankingEngine | None = None,
         cache: SQLiteSearchCache | None = None,
+        security_filter: SecurityFilter | None = None,
+        source_comparator: SourceComparator | None = None,
         max_results: int = 10,
         max_candidates: int = 30,
     ) -> None:
@@ -31,11 +42,13 @@ class FindService:
         self.search_engine = search_engine
         self.ranking_engine = ranking_engine
         self.cache = cache
+        self.security_filter = security_filter
+        self.source_comparator = source_comparator
         self.max_results = max_results
         self.max_candidates = max_candidates
 
     async def find(self, request: FindRequest) -> FindResponse:
-        """Process a `/find` request and return ranked, explained sources."""
+        """Process a `/find` request and return ranked, explained, scanned sources."""
         max_age_days = request.freshness.max_age_days if request.freshness else None
         processed = self.query_processor.process(
             query=request.query,
@@ -71,21 +84,65 @@ class FindService:
             account=request.account,
             limit=candidate_limit,
         )
+
+        # P2: Scan candidate titles, snippets, descriptions, and URLs for prompt injection / suspicious links.
+        candidate_notes: dict[str, str] = {}
+        snippet_by_url: dict[str, str] = {}
+        for cand in candidates:
+            snippet_by_url[cand.url] = cand.snippet or ""
+            notes: list[str] = []
+            if self.security_filter is not None:
+                meta_text = " ".join(
+                    str(v) for v in (cand.metadata or {}).values() if isinstance(v, str)
+                )
+                combined = f"{cand.title}\n{cand.snippet}\n{meta_text}".strip()
+                scan = self.security_filter.scan(combined, source_url=cand.url)
+                if scan.injection_detected:
+                    notes.append("[Caution: untrusted snippet contains prompt-injection directives.]")
+            url_flags = inspect_suspicious_url(cand.url)
+            if url_flags:
+                notes.append(f"[Caution: suspicious link ({', '.join(url_flags[:2])}).]")
+            if notes:
+                candidate_notes[cand.url] = " ".join(notes)
+
         ranked = self.ranking_engine.rank(
             processed_query=processed,
             candidates=candidates,
             limit=self.max_results,
         )
-        results = [
-            FindResult(
-                url=item.url,
-                title=item.title,
-                date=item.date,
-                trust=item.trust,
-                why=item.why[:300],
+
+        # P1: Deterministic cross-source comparison on top ranked candidates (zero extra HTTP fetches).
+        comparison_notes: dict[str, str] = {}
+        if self.source_comparator is not None and len(ranked) >= 2:
+            comparable = [
+                ComparableSource(
+                    url=item.url,
+                    title=item.title,
+                    text=snippet_by_url.get(item.url, ""),
+                    date=item.date,
+                    trust=item.trust,
+                )
+                for item in ranked[: self.max_results]
+            ]
+            report = self.source_comparator.compare(comparable)
+            comparison_notes = report.notes_by_url
+
+        results: list[FindResult] = []
+        for item in ranked[: self.max_results]:
+            why = item.why
+            if item.url in comparison_notes:
+                why = _append_note(why, comparison_notes[item.url])
+            if item.url in candidate_notes:
+                why = _append_note(why, candidate_notes[item.url])
+            results.append(
+                FindResult(
+                    url=item.url,
+                    title=item.title,
+                    date=item.date,
+                    trust=item.trust,
+                    why=why[:300],
+                )
             )
-            for item in ranked[: self.max_results]
-        ]
 
         # Guarantee strict 64 KiB contract cap by dropping lowest-ranked trailing items if needed.
         while results and not fits_byte_limit("/find", {"results": [r.model_dump() for r in results]}):

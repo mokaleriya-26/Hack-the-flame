@@ -51,8 +51,18 @@ class OpenService:
         self.security_filter = security_filter
         self.page_cache = page_cache
 
-    async def open_slice(self, request: OpenRequest) -> OpenResponse:
-        """Return only the requested slice from a webpage URL."""
+    async def open_slice(
+        self,
+        request: OpenRequest,
+        *,
+        query: str | None = None,
+    ) -> OpenResponse:
+        """Return only the requested slice from a webpage URL.
+
+        `query` is optional and never required by the official `agent-search/1`
+        `/open` wire schema; when supplied internally, evidence verification
+        returns exact grounded quotes via the official `warnings[]` channel.
+        """
         extracted: ExtractedContent | None = None
 
         # Check slice cache first on unauthenticated requests so /inspect -> /open is exact & fast.
@@ -91,8 +101,32 @@ class OpenService:
             warnings.extend(freshness.warnings)
 
         if self.evidence_verifier is not None:
-            assessment = self.evidence_verifier.verify(url=request.url, content=content)
+            # Pass optional query when provided; never fabricate a missing query.
+            effective_query = query if query else getattr(request, "query", None)
+            assessment = self.evidence_verifier.verify(
+                url=request.url,
+                content=content,
+                query=effective_query,
+            )
             warnings.extend(assessment.warnings)
+            # Surface grounded quote & trust metadata through warnings[] when a query exists
+            # without altering the official OpenResponse schema.
+            if effective_query and assessment.supporting_quotes:
+                status = getattr(assessment, "status", "supported")
+                if status in {"supported", "related_only"}:
+                    quote_detail = (
+                        f"Evidence ({status}, trust={assessment.trust_score:.2f}): "
+                        f"\"{assessment.supporting_quotes[0][:210]}\""
+                    )[:300]
+                    warnings.append(WarningItem(code="other", detail=quote_detail))
+            logger.debug(
+                "Evidence verified | url=%s | slice_id=%s | status=%s | trust=%.2f | quotes=%d",
+                request.url,
+                request.slice_id,
+                getattr(assessment, "status", "unknown"),
+                assessment.trust_score,
+                len(assessment.supporting_quotes),
+            )
 
         deduped_warnings = _dedupe_warnings(warnings)
 

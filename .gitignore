@@ -36,6 +36,8 @@ env/
 # Runtime artifacts & local caches
 logs/*.log
 data/*.db
+data/*.db-shm
+data/*.db-wal
 data/*.sqlite*
 data/cache/
 .pytest_cache/

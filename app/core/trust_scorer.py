@@ -6,16 +6,22 @@ import re
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
+_MEASURED_DATA_RE = re.compile(
+    r"(?:\b\d+(?:\.\d+)?\s*(?:ms|us|µs|sec|seconds?|jobs?/day|jobs?/s|ops/s|req/s|rps|qps|mb|gb|kb|tb|p50|p95|p99)\b|"
+    r"\b(?:p50|p95|p99)\s*[:=]?\s*\d+(?:\.\d+)?\s*(?:ms|s)?\b|"
+    r"\bn\s*=\s*\d+(?:,\d{3})*\b|"
+    r"\b(?:i|we)\s+(?:ran|tested|benchmarked|measured)\b[^.]{0,80}\d+)",
+    re.IGNORECASE,
+)
 _PRIMARY_EVIDENCE_RE = re.compile(
-    r"\b(benchmark|measured|experiment|methodology|dataset|statute|opinion|ruling|"
+    r"\b(experiment|dataset|statute|opinion|ruling|"
     r"rfc\s*\d+|doi\s*:|peer[- ]reviewed|official\s+documentation|release\s+notes|"
     r"specification|changelog|security\s+advisory|recall\s+notice|safety\s+notice|"
     r"court\s+of\s+appeals|supreme\s+court|reproducible|workload|hardware|"
-    r"i\s+(?:ran|tested|benchmarked|measured)|we\s+(?:ran|tested|benchmarked|measured)|"
-    r"\d+(?:\.\d+)?\s*(?:ms|sec|seconds?|jobs?/day|jobs?/s|ops/s|req/s|rps|qps|mb|gb|kb|p95|p99)|"
     r"\d+\s+F\.\s*(?:2d|3d|4th)\s+\d+|\d+\s+U\.S\.\s+\d+)\b",
     re.IGNORECASE,
 )
+_BUZZWORD_ONLY_RE = re.compile(r"\b(benchmark|measured|methodology|performance)\b", re.IGNORECASE)
 _LOW_TRUST_TEXT_RE = re.compile(
     r"\b(affiliate|sponsored\s+post|paid\s+partnership|top\s+\d+\s+best|best\s+\w+\s+to\s+buy|"
     r"buy\s+now|promo\s+code|coupon|discount\s+code|miracle|guaranteed\s+results|"
@@ -103,13 +109,21 @@ class TrustScorer:
             reasons.append("URL path indicates promotional, affiliate, or sponsored content.")
             signals += 1
 
-        # Evidence and quality signals in available text.
+        # Evidence and quality signals: reward real measured data more than bare buzzwords.
+        measured_hits = _MEASURED_DATA_RE.findall(text)
         evidence_hits = _PRIMARY_EVIDENCE_RE.findall(text)
+        if measured_hits:
+            boost = min(0.22, 0.08 * len({h.lower() for h in measured_hits}))
+            score += boost
+            reasons.append("Contains concrete measured metrics or test results.")
+            signals += 1
         if evidence_hits:
             boost = min(0.18, 0.06 * len({h.lower() for h in evidence_hits}))
             score += boost
-            reasons.append("Contains primary-source or empirical evidence indicators.")
+            reasons.append("Contains primary-source or authoritative evidence indicators.")
             signals += 1
+        elif not measured_hits and _BUZZWORD_ONLY_RE.search(text):
+            score += 0.02
 
         if _AUTHOR_OR_ORG_RE.search(text):
             score += 0.05
@@ -128,7 +142,7 @@ class TrustScorer:
             reasons.append("Contains promotional, affiliate, or listicle language.")
             signals += 1
 
-        if len(snippet.strip()) < 25 and not evidence_hits:
+        if len(snippet.strip()) < 25 and not evidence_hits and not measured_hits:
             score -= 0.04
             reasons.append("Limited snippet evidence available to verify source authority.")
 

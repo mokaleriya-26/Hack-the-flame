@@ -19,8 +19,10 @@ from app.core.search_engine import (
     TavilySearchProvider,
 )
 from app.core.security_filter import PromptInjectionFilter
+from app.core.source_comparator import SourceComparator
 from app.core.spam_detector import SpamDetector
 from app.core.trust_scorer import TrustScorer
+from app.core.version_tracker import PageVersionTracker
 from app.core.webpage_fetcher import SafeWebpageFetcher
 from app.services.find_service import FindService
 from app.services.inspect_service import InspectService
@@ -92,6 +94,13 @@ def _build_browser_manager(settings: Settings) -> PlaywrightBrowserManager | Non
     )
 
 
+def _build_version_tracker(settings: Settings) -> PageVersionTracker:
+    return PageVersionTracker(
+        settings.resolved_cache_db_path,
+        enabled=settings.cache_enabled,
+    )
+
+
 def get_app_settings(request: Request) -> Settings:
     return request.app.state.settings
 
@@ -131,6 +140,8 @@ def get_find_service(request: Request) -> FindService:
         search_engine=search_engine,
         ranking_engine=ranking_engine,
         cache=cache,
+        security_filter=PromptInjectionFilter(),
+        source_comparator=SourceComparator(),
         max_results=settings.max_find_results,
         max_candidates=settings.max_search_candidates,
     )
@@ -150,6 +161,7 @@ def get_inspect_service(request: Request) -> InspectService:
         extractor=StructuredContentExtractor(),
         security_filter=PromptInjectionFilter(),
         page_cache=page_cache,
+        version_tracker=_build_version_tracker(settings),
         max_slices=settings.max_outline_slices,
     )
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from app.api.schemas import InspectRequest, InspectResponse, SliceSummary, WarningItem
 from app.core.content_extractor import ContentExtractor, StructuredContentExtractor
 from app.core.security_filter import SecurityFilter
+from app.core.version_tracker import PageVersionTracker
 from app.core.webpage_fetcher import WebpageFetcher
 from app.services.exceptions import NotImplementedServiceError, ServiceError
 from app.utils.limits import fits_byte_limit
@@ -23,7 +24,7 @@ def _dedupe_warnings(warnings: list[WarningItem]) -> list[WarningItem]:
 
 
 class InspectService:
-    """Orchestrates safe fetching, security scanning, slicing, and slice caching."""
+    """Orchestrates safe fetching, security scanning, version tracking, slicing, and caching."""
 
     def __init__(
         self,
@@ -31,12 +32,14 @@ class InspectService:
         extractor: ContentExtractor | None = None,
         security_filter: SecurityFilter | None = None,
         page_cache: SQLitePageCache | None = None,
+        version_tracker: PageVersionTracker | None = None,
         max_slices: int = 200,
     ) -> None:
         self.fetcher = fetcher
         self.extractor = extractor
         self.security_filter = security_filter
         self.page_cache = page_cache
+        self.version_tracker = version_tracker
         self.max_slices = max_slices
 
     async def inspect(self, request: InspectRequest) -> InspectResponse:
@@ -46,7 +49,15 @@ class InspectService:
                 "/inspect is not configured."
             )
 
-        page = await self.fetcher.fetch(url=request.url, account=request.account)
+        try:
+            page = await self.fetcher.fetch(url=request.url, account=request.account)
+        except ServiceError as exc:
+            if self.version_tracker is not None and request.account is None:
+                # Preserve prior snapshot without overwriting it with empty content.
+                self.version_tracker.record_unavailable(request.url, reason=exc.message)
+            raise
+
+        version_warnings: list[WarningItem] = []
 
         # Extract once and reuse for both slice caching and query-ranked outline generation.
         if isinstance(self.extractor, StructuredContentExtractor):
@@ -68,8 +79,28 @@ class InspectService:
                         for s in all_slices
                     ],
                 )
+            if (
+                self.version_tracker is not None
+                and request.account is None
+                and not page.login_detected
+                and all_slices
+            ):
+                snapshot_text = "\n\n".join(f"## {s.title}\n{s.content}" for s in all_slices)
+                ver = self.version_tracker.record_observation(
+                    request.url,
+                    snapshot_text,
+                    metadata={
+                        "title": meta.title,
+                        "published_date": meta.published_date,
+                        "content_type": meta.content_type,
+                        "status_code": meta.status_code,
+                    },
+                    is_authenticated=False,
+                )
+                version_warnings.extend(ver.warnings)
+
             slices = self.extractor.rank_slices(all_slices, request.query)[: self.max_slices]
-            warnings = list(page_warnings)
+            warnings = list(page_warnings) + version_warnings
         else:
             outline = self.extractor.build_outline(page=page, query=request.query)
             slices = list(outline.slices[: self.max_slices])
