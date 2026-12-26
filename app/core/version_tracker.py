@@ -8,6 +8,7 @@ import logging
 import re
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -147,30 +148,34 @@ class PageVersionTracker:
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        if not self._initialized:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS page_versions (
-                    version_id TEXT PRIMARY KEY,
-                    canonical_url TEXT NOT NULL,
-                    content_hash TEXT NOT NULL,
-                    normalized_hash TEXT NOT NULL,
-                    captured_at REAL NOT NULL,
-                    content TEXT NOT NULL,
-                    metadata_json TEXT NOT NULL
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            if not self._initialized:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS page_versions (
+                        version_id TEXT PRIMARY KEY,
+                        canonical_url TEXT NOT NULL,
+                        content_hash TEXT NOT NULL,
+                        normalized_hash TEXT NOT NULL,
+                        captured_at REAL NOT NULL,
+                        content TEXT NOT NULL,
+                        metadata_json TEXT NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_page_versions_url_time
-                ON page_versions (canonical_url, captured_at DESC)
-                """
-            )
-            conn.commit()
-            self._initialized = True
-        return conn
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_page_versions_url_time
+                    ON page_versions (canonical_url, captured_at DESC)
+                    """
+                )
+                conn.commit()
+                self._initialized = True
+            return conn
+        except Exception:
+            conn.close()
+            raise
 
     @staticmethod
     def _sanitize_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
@@ -188,7 +193,7 @@ class PageVersionTracker:
             return None
         key = normalize_url(url)
         try:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn, conn:
                 row = conn.execute(
                     """
                     SELECT version_id, canonical_url, content_hash, captured_at, content, metadata_json
@@ -218,7 +223,7 @@ class PageVersionTracker:
             return []
         key = normalize_url(url)
         try:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn, conn:
                 rows = conn.execute(
                     """
                     SELECT version_id, canonical_url, content_hash, captured_at, content, metadata_json
@@ -306,7 +311,7 @@ class PageVersionTracker:
         now = time.time()
         version_id = f"v-{_sha256(f'{key}:{content_hash}:{now}')[:12]}"
         try:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn, conn:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO page_versions

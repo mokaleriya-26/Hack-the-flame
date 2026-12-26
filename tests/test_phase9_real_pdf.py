@@ -5,7 +5,9 @@ Automatically skipped if the optional `pymupdf` package is not installed.
 
 from __future__ import annotations
 
-import pymupdf
+import pytest
+
+pymupdf = pytest.importorskip("pymupdf")
 
 from app.core.content_extractor import StructuredContentExtractor
 from app.core.webpage_fetcher import FetchedPage

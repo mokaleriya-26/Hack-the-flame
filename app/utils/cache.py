@@ -7,6 +7,7 @@ import json
 import logging
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -54,27 +55,31 @@ class SQLiteSearchCache:
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        if not self._initialized:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS search_cache (
-                    cache_key TEXT PRIMARY KEY,
-                    payload_json TEXT NOT NULL,
-                    expires_at REAL NOT NULL
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            if not self._initialized:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS search_cache (
+                        cache_key TEXT PRIMARY KEY,
+                        payload_json TEXT NOT NULL,
+                        expires_at REAL NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            conn.commit()
-            self._initialized = True
-        return conn
+                conn.commit()
+                self._initialized = True
+            return conn
+        except Exception:
+            conn.close()
+            raise
 
     def get(self, key: str) -> dict[str, Any] | None:
         if not self.enabled:
             return None
         try:
             now = time.time()
-            with self._connect() as conn:
+            with closing(self._connect()) as conn, conn:
                 row = conn.execute(
                     "SELECT payload_json, expires_at FROM search_cache WHERE cache_key = ?",
                     (key,),
@@ -98,7 +103,7 @@ class SQLiteSearchCache:
         try:
             expires_at = time.time() + self.ttl_seconds
             encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-            with self._connect() as conn:
+            with closing(self._connect()) as conn, conn:
                 conn.execute(
                     """
                     INSERT INTO search_cache (cache_key, payload_json, expires_at)
@@ -117,7 +122,7 @@ class SQLiteSearchCache:
         if not self.enabled:
             return 0
         try:
-            with self._connect() as conn:
+            with closing(self._connect()) as conn, conn:
                 cur = conn.execute("DELETE FROM search_cache WHERE expires_at <= ?", (time.time(),))
                 conn.commit()
                 return cur.rowcount or 0

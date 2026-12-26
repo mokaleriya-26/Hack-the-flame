@@ -7,6 +7,7 @@ import json
 import logging
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -37,31 +38,35 @@ class SQLitePageCache:
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        if not self._initialized:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS page_cache (
-                    canonical_url TEXT PRIMARY KEY,
-                    payload_json TEXT NOT NULL,
-                    expires_at REAL NOT NULL
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            if not self._initialized:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS page_cache (
+                        canonical_url TEXT PRIMARY KEY,
+                        payload_json TEXT NOT NULL,
+                        expires_at REAL NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS slice_cache (
-                    canonical_url TEXT NOT NULL,
-                    slice_id TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    expires_at REAL NOT NULL,
-                    PRIMARY KEY (canonical_url, slice_id)
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS slice_cache (
+                        canonical_url TEXT NOT NULL,
+                        slice_id TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        expires_at REAL NOT NULL,
+                        PRIMARY KEY (canonical_url, slice_id)
+                    )
+                    """
                 )
-                """
-            )
-            conn.commit()
-            self._initialized = True
-        return conn
+                conn.commit()
+                self._initialized = True
+            return conn
+        except Exception:
+            conn.close()
+            raise
 
     def get_page(self, url: str) -> dict[str, Any] | None:
         if not self.enabled:
@@ -69,7 +74,7 @@ class SQLitePageCache:
         key = normalize_url(url)
         try:
             now = time.time()
-            with self._connect() as conn:
+            with closing(self._connect()) as conn, conn:
                 row = conn.execute(
                     "SELECT payload_json, expires_at FROM page_cache WHERE canonical_url = ?",
                     (key,),
@@ -100,7 +105,7 @@ class SQLitePageCache:
             serializable["body_b64"] = base64.b64encode(body).decode("ascii")
             encoded = json.dumps(serializable, ensure_ascii=False, separators=(",", ":"))
             expires_at = time.time() + self.ttl_seconds
-            with self._connect() as conn:
+            with closing(self._connect()) as conn, conn:
                 conn.execute(
                     """
                     INSERT INTO page_cache (canonical_url, payload_json, expires_at)
@@ -121,7 +126,7 @@ class SQLitePageCache:
         key = normalize_url(url)
         try:
             now = time.time()
-            with self._connect() as conn:
+            with closing(self._connect()) as conn, conn:
                 row = conn.execute(
                     "SELECT payload_json, expires_at FROM slice_cache WHERE canonical_url = ? AND slice_id = ?",
                     (key, slice_id),
@@ -148,7 +153,7 @@ class SQLitePageCache:
         key = normalize_url(url)
         try:
             expires_at = time.time() + self.ttl_seconds
-            with self._connect() as conn:
+            with closing(self._connect()) as conn, conn:
                 # Replace stale slice set for this page atomically so /inspect and /open match.
                 conn.execute("DELETE FROM slice_cache WHERE canonical_url = ?", (key,))
                 conn.executemany(
