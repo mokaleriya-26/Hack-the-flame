@@ -21,9 +21,11 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 _QUALITY_EVIDENCE_RE = re.compile(
     r"\b(benchmark|measured|table|section|official|documentation|specification|"
     r"holding|opinion|effective|deadline|limit|pricing|isolation|recall|fix|"
-    r"methodology|workload|hardware|p95|p99|throughput|latency|"
+    r"methodology|workload|hardware|p95|p99|throughput|latency|reported|"
     r"i\s+(?:ran|tested|benchmarked|measured)|we\s+(?:ran|tested|benchmarked|measured)|"
-    r"\d+(?:\.\d+)?\s*(?:ms|jobs?/day|jobs?/s|ops/s|req/s|rps|qps|mb|gb))\b",
+    r"\d+(?:\.\d+)?\s*(?:ms|jobs?/day|jobs?/s|ops/s|req/s|rps|qps|mb|gb|%|"
+    r"million|billion|thousand))\b|"
+    r"[$€£]\s?\d+(?:,\d{3})*(?:\.\d+)?",
     re.IGNORECASE,
 )
 _GENERIC_DOMAIN_TOKENS = frozenset(

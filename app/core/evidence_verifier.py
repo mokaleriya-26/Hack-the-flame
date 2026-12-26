@@ -294,7 +294,15 @@ class DefaultEvidenceVerifier:
         polarity_conflict = False
         if quotes and best_overlap >= 2 and not is_negative_holding:
             top_has_neg = bool(_NEGATION_RE.search(quotes[0]))
-            if top_has_neg != q_has_neg and re.search(r"\b(recall(?:ed)?|right|supported|allow(?:ed)?|required|prohibited)\b", query, re.I):
+            if top_has_neg != q_has_neg and re.search(
+                r"\b(recall(?:ed)?|right|supports?|supported|allow(?:s|ed)?|required|"
+                r"prohibited|includes?|included|charges?|charged|contains?|contained|"
+                r"offers?|offered|provides?|provided|covers?|covered|accepts?|accepted|"
+                r"enables?|enabled|permits?|permitted|grants?|granted|applies?|applied|"
+                r"guarantees?|guaranteed|declares?|declared|expires?|expired)\b",
+                query,
+                re.I,
+            ):
                 polarity_conflict = True
                 conflicts.append("polarity_tension")
 
