@@ -15,6 +15,7 @@ from app.core.search_engine import (
     BraveSearchProvider,
     CompositeSearchEngine,
     ConfigurableJsonSearchProvider,
+    ExaSearchProvider,
     SearchProvider,
     TavilySearchProvider,
 )
@@ -51,6 +52,14 @@ def build_fallback_providers(settings: Settings, http_client: SafeHttpClient) ->
         providers.append(BraveSearchProvider(settings.brave_search_api_key, http_client))
     if mode in {"auto", "tavily"} and settings.tavily_api_key:
         providers.append(TavilySearchProvider(settings.tavily_api_key, http_client))
+    if mode in {"auto", "exa"} and settings.exa_api_key:
+        providers.append(
+            ExaSearchProvider(
+                settings.exa_api_key,
+                http_client,
+                timeout_seconds=settings.secondary_search_timeout_seconds if mode == "auto" else None,
+            )
+        )
     return providers
 
 
@@ -62,6 +71,7 @@ def has_fallback_search_provider(settings: Settings) -> bool:
         (settings.search_provider in {"auto", "generic_json"} and settings.search_provider_url)
         or (settings.search_provider in {"auto", "brave"} and settings.brave_search_api_key)
         or (settings.search_provider in {"auto", "tavily"} and settings.tavily_api_key)
+        or (settings.search_provider in {"auto", "exa"} and settings.exa_api_key)
     )
 
 
@@ -114,6 +124,11 @@ def get_find_service(request: Request) -> FindService:
         fallback_providers=fallback_providers,
         max_candidates=settings.max_search_candidates,
         query_param=settings.search_provider_query_param,
+        min_candidates_before_stop=settings.secondary_search_min_candidates,
+        secondary_search_enabled=settings.secondary_search_enabled,
+        secondary_min_quality_ratio=settings.secondary_search_min_quality_ratio,
+        enable_role_secondary_search=settings.role_secondary_search_enabled,
+        comparison_mode=settings.exa_comparison_enabled,
     )
     weights = RankingWeights(
         relevance=settings.rank_weight_relevance,

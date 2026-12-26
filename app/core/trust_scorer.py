@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from typing import Literal
+from urllib.parse import parse_qsl, unquote, urlparse
 
 _MEASURED_DATA_RE = re.compile(
     r"(?:\b\d+(?:\.\d+)?\s*(?:ms|us|µs|sec|seconds?|jobs?/day|jobs?/s|ops/s|req/s|rps|qps|mb|gb|kb|tb|p50|p95|p99)\b|"
@@ -34,9 +35,229 @@ _FORUM_UGC_RE = re.compile(
     re.IGNORECASE,
 )
 _STANDARDS_DOMAIN_RE = re.compile(
-    r"(?:^|\.)(?:rfc-editor\.org|w3\.org|ietf\.org|iso\.org|ieee\.org|nist\.gov|ecfr\.gov|sec\.gov)$",
+    r"(?:^|\.)(?:rfc-editor\.org|w3\.org|ietf\.org|iso\.org|ieee\.org|"
+    r"nist\.gov|ecfr\.gov|sec\.gov|cve\.org|mitre\.org|federalregister\.gov|congress\.gov)$",
     re.IGNORECASE,
 )
+_OFFICIAL_MULTI_SLD = frozenset({"co", "gov", "ac", "org", "edu", "net", "ne", "or", "go", "com"})
+_SHORTENER_DOMAINS = frozenset(
+    {
+        "bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "buff.ly",
+        "is.gd", "rb.gy", "cutt.ly", "shorturl.at", "lnkd.in",
+    }
+)
+_AUTHORITY_HOST_TOKENS = (
+    "rfc-editor", "ietf", "nist", "ecfr", "supremecourt", "federalregister",
+    "congress", "fda", "epa", "cdc", "irs", "sec", "who", "w3c", "ieee", "iso",
+    "openssl", "apache", "python", "fastapi", "cloudflare", "github", "microsoft",
+    "google", "mitre", "cve",
+)
+_MIRROR_SUBDOMAIN_TOKENS = frozenset(
+    {"ietf", "rfc", "rfc-editor", "w3", "w3c", "iso", "ieee", "nist", "ecfr", "sec", "fda", "epa", "cdc", "irs", "who"}
+)
+_WRAPPER_PATH_RE = re.compile(
+    r"(?:/(?:view|proxy|mirror|cache|cached|reader|embed|frame|amp)/(?:https?(?::|%3a)|www\.|[a-z0-9-]+\.(?:org|gov|edu|int|com|net|io)/)|"
+    r"/web/\d{8,14}/(?:https?(?::|%3a)|www\.))",
+    re.IGNORECASE,
+)
+_MIRROR_PATH_RE = re.compile(
+    r"(?:/mirrors?/|-translat(?:e|er|or)/|/rfcs?/(?:rfc[-_]?\d+|\d+))",
+    re.IGNORECASE,
+)
+_MIRROR_TEXT_RE = re.compile(
+    r"\b(?:unofficial\s+mirror|mirror\s+of|republished\s+from|translated\s+from|reader\s+view)\b|日本語訳",
+    re.IGNORECASE,
+)
+_EMBEDDED_OFFICIAL_RE = re.compile(
+    r"(?:^|[-.])(?:www[-.])?(?:"
+    + "|".join(re.escape(tok) for tok in _AUTHORITY_HOST_TOKENS)
+    + r")(?:[-.]|$)",
+    re.IGNORECASE,
+)
+_MANGLED_TLD_RE = re.compile(r"(?:^|[-.])www[-]|[--]{2,}|[-](?:org|gov|edu|int)(?:[-.]|$)", re.IGNORECASE)
+_CLONE_NUMERIC_SUBDOMAIN_RE = re.compile(r"(?:^|[.-])(?:docs|api|help|wiki|guide|ref|manual)[-_]?\d{5,}[-_]?|(?:^|[.-])[a-z]+-\d{6,}-[a-z]+", re.IGNORECASE)
+_REHOSTED_STD_PATH_RE = re.compile(r"(?:/mirrors?/|/rfc(?:s)?/rfc[-_]?\d+)", re.IGNORECASE)
+_EMBEDDED_DOMAIN_SUFFIX_RE = re.compile(
+    r"(?:^|[./-])(?:rfc-editor|ietf|nist|ecfr|supremecourt|federalregister|congress|w3|ieee|iso|mitre|cve)"
+    r"[.-](?:org|gov|edu|int)(?:$|[./-])",
+    re.IGNORECASE,
+)
+_WRAPPER_QUERY_KEYS = frozenset({"url", "u", "target", "dest", "destination", "redirect", "next", "src"})
+
+AuthenticityKind = Literal[
+    "canonical_primary",
+    "secondary_legit",
+    "mirror",
+    "wrapper",
+    "lookalike_suspicious",
+    "shortener",
+]
+
+
+@dataclass(slots=True)
+class SourceAuthenticity:
+    """Generic domain/path authenticity classification for a candidate URL."""
+
+    kind: AuthenticityKind
+    registrable_domain: str
+    subdomain: str
+    is_canonical_official: bool
+    is_suspicious: bool
+    trust_delta: float = 0.0
+    reasons: list[str] = field(default_factory=list)
+
+
+def _split_host(hostname: str) -> tuple[str, str, str]:
+    """Return `(subdomain, registrable_domain, sld)` conservatively without external PSL deps."""
+    host = (hostname or "").lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    labels = [lbl for lbl in host.split(".") if lbl]
+    if len(labels) < 2:
+        return "", host, host
+    if len(labels) >= 3 and labels[-2] in _OFFICIAL_MULTI_SLD and len(labels[-1]) == 2:
+        reg = ".".join(labels[-3:])
+        sub = ".".join(labels[:-3])
+        sld = labels[-3]
+    else:
+        reg = ".".join(labels[-2:])
+        sub = ".".join(labels[:-2])
+        sld = labels[-2]
+    return sub, reg, sld
+
+
+def analyze_source_authenticity(
+    url: str,
+    title: str = "",
+    snippet: str = "",
+) -> SourceAuthenticity:
+    """Classify a URL generically into canonical primary, legit secondary, mirror, wrapper, lookalike, or shortener."""
+    parsed = urlparse(url or "")
+    host = (parsed.hostname or "").lower().rstrip(".")
+    raw_path = unquote(parsed.path or "/")
+    path_lower = raw_path.lower()
+    sub, reg, _ = _split_host(host)
+    text = f"{title} {snippet}".strip()
+
+    # 1. URL shorteners cannot establish primary provenance on their own.
+    if reg in _SHORTENER_DOMAINS or host in _SHORTENER_DOMAINS:
+        return SourceAuthenticity(
+            kind="shortener",
+            registrable_domain=reg,
+            subdomain=sub,
+            is_canonical_official=False,
+            is_suspicious=True,
+            trust_delta=-0.18,
+            reasons=["Shortened URL obscures canonical destination domain."],
+        )
+
+    # 2. Exact canonical official host check (must be exact suffix, never embedded in another domain).
+    is_exact_standards = bool(_STANDARDS_DOMAIN_RE.search(host))
+    is_exact_gov = host.endswith(".gov") or host.endswith(".gov.uk") or ".gov." in reg
+    is_exact_edu = host.endswith(".edu") or host.endswith(".ac.uk") or ".edu." in reg or ".ac." in reg
+    is_exact_official_prefix = (
+        host.startswith("docs.")
+        or host.startswith("developers.")
+        or host.startswith("developer.")
+        or host.startswith("security.")
+        or host.startswith("trust.")
+        or host.startswith("legal.")
+    )
+
+    # Reject path-based proxy/reader wrappers on non-canonical hosts (even if wrapping an official URL).
+    if not (is_exact_standards or is_exact_gov or is_exact_edu):
+        if _WRAPPER_PATH_RE.search(path_lower) or _EMBEDDED_DOMAIN_SUFFIX_RE.search(path_lower):
+            return SourceAuthenticity(
+                kind="wrapper",
+                registrable_domain=reg,
+                subdomain=sub,
+                is_canonical_official=False,
+                is_suspicious=True,
+                trust_delta=-0.18,
+                reasons=["Path wraps or proxies another site instead of serving the canonical source."],
+            )
+        for key, value in parse_qsl(parsed.query or "", keep_blank_values=False):
+            if key.lower() in _WRAPPER_QUERY_KEYS and (
+                "http://" in value.lower() or "https://" in value.lower() or _EMBEDDED_DOMAIN_SUFFIX_RE.search(value)
+            ):
+                return SourceAuthenticity(
+                    kind="wrapper",
+                    registrable_domain=reg,
+                    subdomain=sub,
+                    is_canonical_official=False,
+                    is_suspicious=True,
+                    trust_delta=-0.18,
+                    reasons=["Query parameter wraps an external destination URL."],
+                )
+
+        # 3. Deceptive lookalike / random-clone subdomain impersonation (unrelated registrable domain).
+        if sub:
+            norm_sub = re.sub(r"-+", "-", sub)
+            mangled_official = (
+                bool(_EMBEDDED_DOMAIN_SUFFIX_RE.search(sub))
+                or bool(_EMBEDDED_DOMAIN_SUFFIX_RE.search(norm_sub))
+                or (bool(_EMBEDDED_OFFICIAL_RE.search(norm_sub)) and bool(_MANGLED_TLD_RE.search(sub)))
+                or bool(_CLONE_NUMERIC_SUBDOMAIN_RE.search(sub))
+                or (".gov." in f".{sub}." or ".edu." in f".{sub}.")
+            )
+            if mangled_official:
+                return SourceAuthenticity(
+                    kind="lookalike_suspicious",
+                    registrable_domain=reg,
+                    subdomain=sub,
+                    is_canonical_official=False,
+                    is_suspicious=True,
+                    trust_delta=-0.26,
+                    reasons=["Subdomain appears to mimic an official domain on an unrelated host."],
+                )
+
+        # 4. Unofficial mirror/translation host (secondary below canonical originals, never blanket-blocked).
+        sub_labels = [lbl for lbl in sub.split(".") if lbl] if sub else []
+        claims_mirror_sub = any(lbl in _MIRROR_SUBDOMAIN_TOKENS for lbl in sub_labels)
+        if claims_mirror_sub or _MIRROR_PATH_RE.search(path_lower) or _MIRROR_TEXT_RE.search(text):
+            return SourceAuthenticity(
+                kind="mirror",
+                registrable_domain=reg,
+                subdomain=sub,
+                is_canonical_official=False,
+                is_suspicious=False,
+                trust_delta=-0.08,
+                reasons=["Appears to be an unofficial mirror, translation, or reader copy."],
+            )
+
+    # Even on legitimate academic/gov repositories, an explicit rehosted standards/mirror path
+    # is a secondary mirror copy relative to the canonical standards issuer.
+    if not is_exact_standards and (is_exact_edu or is_exact_gov) and _REHOSTED_STD_PATH_RE.search(path_lower):
+        return SourceAuthenticity(
+            kind="mirror",
+            registrable_domain=reg,
+            subdomain=sub,
+            is_canonical_official=False,
+            is_suspicious=False,
+            trust_delta=-0.08,
+            reasons=["Rehosted copy of a standard on a secondary repository."],
+        )
+
+    if is_exact_standards or is_exact_gov or is_exact_edu or is_exact_official_prefix:
+        return SourceAuthenticity(
+            kind="canonical_primary",
+            registrable_domain=reg,
+            subdomain=sub,
+            is_canonical_official=True,
+            is_suspicious=False,
+            trust_delta=0.0,
+            reasons=[],
+        )
+
+    return SourceAuthenticity(
+        kind="secondary_legit",
+        registrable_domain=reg,
+        subdomain=sub,
+        is_canonical_official=False,
+        is_suspicious=False,
+        trust_delta=0.0,
+        reasons=[],
+    )
 _BUZZWORD_ONLY_RE = re.compile(r"\b(benchmark|measured|methodology|performance)\b", re.IGNORECASE)
 _LOW_TRUST_TEXT_RE = re.compile(
     r"\b(affiliate|sponsored\s+post|paid\s+partnership|top\s+\d+\s+best|best\s+\w+\s+to\s+buy|"
@@ -82,6 +303,7 @@ class TrustScorer:
         domain = (parsed.hostname or "").lower().rstrip(".")
         path = parsed.path or "/"
         text = f"{title} {snippet}".strip()
+        auth = analyze_source_authenticity(url, title=title, snippet=snippet)
 
         score = self.base_score
         reasons: list[str] = []
@@ -95,7 +317,11 @@ class TrustScorer:
             reasons.append("Served over unencrypted HTTP.")
             signals += 1
 
-        if _STANDARDS_DOMAIN_RE.search(domain):
+        if auth.kind in {"lookalike_suspicious", "wrapper", "shortener", "mirror"}:
+            score += auth.trust_delta
+            reasons.extend(auth.reasons)
+            signals += 1
+        elif _STANDARDS_DOMAIN_RE.search(domain):
             score += 0.16
             reasons.append("Recognized standards or regulatory repository signal.")
             signals += 1
@@ -119,7 +345,7 @@ class TrustScorer:
             score += 0.03
             reasons.append("Organization domain (.org); verify content directly.")
 
-        if _DOCS_PATH_RE.search(path):
+        if auth.kind not in {"lookalike_suspicious", "wrapper", "shortener"} and _DOCS_PATH_RE.search(path):
             score += 0.07
             reasons.append("URL path indicates documentation, specification, legal, or research content.")
             signals += 1

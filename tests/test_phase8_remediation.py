@@ -166,7 +166,12 @@ def test_role_interleaving_prevents_base_results_starving_role_candidates() -> N
             ]
 
     http = SafeHttpClient(resolve_dns=False, transport=httpx.MockTransport(lambda _r: httpx.Response(200)))
-    engine = CompositeSearchEngine(http_client=http, fallback_providers=[_StubProvider()], max_candidates=10)
+    engine = CompositeSearchEngine(
+        http_client=http,
+        fallback_providers=[_StubProvider()],
+        max_candidates=10,
+        enable_role_secondary_search=True,
+    )
     pq = SmartQueryProcessor().process("solar microgrid inverter", role="security")
     items = asyncio.run(engine.search(pq, limit=10))
     assert len(items) == 10

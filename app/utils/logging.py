@@ -27,15 +27,17 @@ _SENSITIVE_KEYS = frozenset(
         "sid",
         "authorization",
         "api_key",
+        "x-api-key",
         "openai_api_key",
         "gemini_api_key",
         "brave_search_api_key",
         "tavily_api_key",
+        "exa_api_key",
     }
 )
 
 _SECRET_PATTERN = re.compile(
-    r"(?i)\b(password|set-cookie|cookie|authorization|api[_-]?key|csrf[_-]?token|_csrf|"
+    r"(?i)\b(password|set-cookie|cookie|authorization|x[-_]api[-_]key|api[_-]?key|csrf[_-]?token|_csrf|"
     r"session[_-]?id|sid|secret|token|pass)\s*([:=])\s*['\"]?[^\s,'\";}]+['\"]?"
 )
 

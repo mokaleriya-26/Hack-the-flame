@@ -15,6 +15,7 @@ from bs4 import BeautifulSoup
 from app.api.schemas import AccountCredentials, SourceHint
 from app.core.freshness_checker import extract_iso_date
 from app.core.query_processor import ProcessedQuery
+from app.core.trust_scorer import analyze_source_authenticity
 from app.services.exceptions import ServiceError
 from app.utils.safe_http import (
     ResponseTooLargeError,
@@ -435,10 +436,173 @@ class TavilySearchProvider:
         )
 
 
+def _parse_exa_candidates(
+    data: Any,
+    *,
+    base_url: str,
+    origin: str,
+    limit: int,
+) -> list[CandidateDocument]:
+    """Parse Exa `/search` camelCase response items into bounded `CandidateDocument` objects."""
+    if not isinstance(data, dict):
+        return []
+    raw_items = data.get("results")
+    if not isinstance(raw_items, list):
+        return []
+
+    candidates: list[CandidateDocument] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        raw_url = _first_str(item, ("url", "link", "id"))
+        resolved = resolve_candidate_url(raw_url, base_url=base_url)
+        if not resolved:
+            continue
+
+        title = _first_str(item, ("title", "name")) or extract_domain(resolved)
+        highlights_raw = item.get("highlights")
+        snippet = ""
+        if isinstance(highlights_raw, list):
+            parts = [str(h).strip() for h in highlights_raw if isinstance(h, str) and h.strip()]
+            if parts:
+                snippet = " ... ".join(parts)
+        if not snippet:
+            snippet = _first_str(item, ("summary", "text", "snippet", "description"))
+
+        raw_date = _first_str(item, ("publishedDate", "published_date", "date"))
+        published_date = extract_iso_date(raw_date) if raw_date else None
+
+        meta: dict[str, Any] = {"providers": [origin]}
+        author = item.get("author")
+        if isinstance(author, str) and author.strip():
+            meta["author"] = author.strip()[:120]
+        score = item.get("score")
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            meta["provider_score"] = round(float(score), 4)
+        if raw_date and not published_date:
+            meta["provider_raw_date"] = raw_date[:64]
+
+        candidates.append(
+            CandidateDocument(
+                url=resolved,
+                title=title[:300],
+                snippet=snippet[:1200],
+                published_date=published_date,
+                origin=origin,
+                metadata=meta,
+            )
+        )
+        if len(candidates) >= limit:
+            break
+    return candidates
+
+
+class ExaSearchProvider:
+    """Optional secondary search provider using the Exa Search API (`EXA_API_KEY`)."""
+
+    name = "exa"
+    ENDPOINT = "https://api.exa.ai/search"
+
+    def __init__(
+        self,
+        api_key: str,
+        http_client: SafeHttpClient,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> None:
+        self._api_key = api_key
+        self.http_client = http_client
+        self.timeout_seconds = timeout_seconds
+
+    async def search(
+        self,
+        query: str,
+        *,
+        limit: int,
+        account: AccountCredentials | None = None,
+    ) -> list[CandidateDocument]:
+        # Never forward benchmark site cookies or log request headers/credentials.
+        response = await self.http_client.post_json(
+            self.ENDPOINT,
+            json_body={
+                "query": query,
+                "type": "auto",
+                "numResults": min(max(limit, 1), 20),
+                "contents": {
+                    "highlights": {
+                        "maxCharacters": 800,
+                    }
+                },
+            },
+            headers={
+                "Accept": "application/json",
+                "x-api-key": self._api_key,
+            },
+            timeout_seconds=self.timeout_seconds,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Exa Search returned HTTP {response.status_code}")
+        data = json.loads(response.text())
+        return _parse_exa_candidates(
+            data,
+            base_url=self.ENDPOINT,
+            origin=self.name,
+            limit=limit,
+        )
+
+
+def _merge_candidate_provenance(existing: CandidateDocument, incoming: CandidateDocument) -> None:
+    """Merge safe provenance and strongest valid metadata when multiple providers find one URL."""
+    providers: list[str] = []
+    for source_meta, source_origin in (
+        (existing.metadata, existing.origin),
+        (incoming.metadata, incoming.origin),
+    ):
+        existing_list = source_meta.get("providers") if isinstance(source_meta, dict) else None
+        if isinstance(existing_list, list):
+            for p in existing_list:
+                if isinstance(p, str) and p and p not in providers:
+                    providers.append(p)
+        if source_origin and source_origin != "unknown" and source_origin not in providers:
+            providers.append(source_origin)
+    if providers:
+        existing.metadata["providers"] = providers
+        existing.metadata["provider_count"] = len(providers)
+
+    existing_auth = analyze_source_authenticity(existing.url, title=existing.title, snippet=existing.snippet)
+    incoming_auth = analyze_source_authenticity(incoming.url, title=incoming.title, snippet=incoming.snippet)
+
+    # Preserve canonical/primary metadata; fill gaps cleanly without destructive overwrites.
+    existing_domain = extract_domain(existing.url)
+    if (not existing.title or existing.title.lower() == existing_domain) and incoming.title:
+        existing.title = incoming.title
+    if not existing.published_date and incoming.published_date:
+        existing.published_date = incoming.published_date
+    if not existing.last_modified and incoming.last_modified:
+        existing.last_modified = incoming.last_modified
+    if not existing.body_text and incoming.body_text:
+        existing.body_text = incoming.body_text
+
+    # Keep the richer bounded snippet unless a suspicious/mirror item tries to overwrite a canonical one.
+    allow_snippet_upgrade = not (
+        existing_auth.is_canonical_official and (incoming_auth.is_suspicious or incoming_auth.kind == "mirror")
+    )
+    if allow_snippet_upgrade and len(incoming.snippet.strip()) > len(existing.snippet.strip()) + 20:
+        existing.snippet = incoming.snippet[:1200]
+
+    # Merge safe non-sensitive scalar metadata keys not already set.
+    _blocked_meta = {"api_key", "x-api-key", "authorization", "cookie", "token", "secret", "password", "providers", "provider_count"}
+    for key, val in (incoming.metadata or {}).items():
+        if key.lower() in _blocked_meta or key in existing.metadata:
+            continue
+        if isinstance(val, (str, int, float, bool)):
+            existing.metadata[key] = val[:160] if isinstance(val, str) else val
+
+
 def deduplicate_candidates(candidates: list[CandidateDocument], limit: int) -> list[CandidateDocument]:
-    """Remove invalid URLs, duplicate canonical URLs, and duplicate title+snippet items."""
-    seen_urls: set[str] = set()
-    seen_fps: set[str] = set()
+    """Deduplicate by canonical URL and fingerprint while merging multi-provider provenance."""
+    seen_urls: dict[str, CandidateDocument] = {}
+    seen_fps: dict[str, CandidateDocument] = {}
     unique: list[CandidateDocument] = []
 
     for item in candidates:
@@ -447,26 +611,73 @@ def deduplicate_candidates(candidates: list[CandidateDocument], limit: int) -> l
             continue
         canonical = normalize_url(resolved)
         if canonical in seen_urls:
+            _merge_candidate_provenance(seen_urls[canonical], item)
             continue
         fp = content_fingerprint(item.title, item.snippet) if (item.title or item.snippet) else ""
         if fp and item.snippet and fp in seen_fps:
+            _merge_candidate_provenance(seen_fps[fp], item)
+            continue
+
+        if len(unique) >= limit:
             continue
 
         item.url = strip_fragment(resolved)
-        item.canonical_url = normalize_url(resolved)
+        item.canonical_url = canonical
         item.domain = extract_domain(item.url)
-        seen_urls.add(canonical)
+        if item.origin and item.origin != "unknown" and "providers" not in item.metadata:
+            item.metadata["providers"] = [item.origin]
+        seen_urls[canonical] = item
         if fp and item.snippet:
-            seen_fps.add(fp)
+            seen_fps[fp] = item
         unique.append(item)
-        if len(unique) >= limit:
-            break
 
     return unique
 
 
+_PRIMARY_SEEKING_TERMS = frozenset(
+    {
+        "documentation", "docs", "reference", "specification", "spec", "official",
+        "manual", "api", "rfc", "iso", "ieee", "cve", "statute", "regulation",
+        "filing", "10-k", "10-q", "advisory", "recall",
+    }
+)
+
+
+def _assess_pool_quality(
+    deduped: list[CandidateDocument],
+    *,
+    min_target: int,
+    min_quality_ratio: float,
+    processed_query: ProcessedQuery | None = None,
+) -> tuple[bool, str]:
+    """Return `(is_sufficient, reason)` to gate secondary provider escalation."""
+    if not deduped:
+        return False, "empty_pool"
+    if len(deduped) < min_target:
+        return False, f"insufficient_candidates({len(deduped)}<{min_target})"
+
+    clean_count = 0
+    canonical_count = 0
+    for item in deduped:
+        auth = analyze_source_authenticity(item.url, title=item.title, snippet=item.snippet)
+        if not auth.is_suspicious and auth.kind != "mirror":
+            clean_count += 1
+        if auth.is_canonical_official:
+            canonical_count += 1
+    ratio = clean_count / len(deduped)
+    if clean_count == 0:
+        return False, "no_clean_sources"
+    if ratio < min_quality_ratio:
+        return False, f"low_quality_ratio({ratio:.2f}<{min_quality_ratio:.2f})"
+    if processed_query is not None and canonical_count == 0:
+        q_tokens = {t.lower() for t in processed_query.query_terms}
+        if q_tokens & _PRIMARY_SEEKING_TERMS:
+            return False, "no_canonical_primary_for_official_query"
+    return True, "sufficient"
+
+
 class CompositeSearchEngine:
-    """Runs `source.search_url` first, then configured fallback providers transparently."""
+    """Runs `source.search_url` first, then primary/secondary fallback providers conditionally."""
 
     def __init__(
         self,
@@ -476,17 +687,33 @@ class CompositeSearchEngine:
         max_candidates: int = 30,
         query_param: str = "q",
         min_candidates_before_stop: int = 5,
+        secondary_search_enabled: bool = True,
+        secondary_min_quality_ratio: float = 0.40,
+        enable_role_secondary_search: bool = False,
+        comparison_mode: bool = False,
     ) -> None:
         self.http_client = http_client
         self.fallback_providers = list(fallback_providers or [])
         self.max_candidates = max_candidates
         self.query_param = query_param
         self.min_candidates_before_stop = max(1, min_candidates_before_stop)
+        self.secondary_search_enabled = secondary_search_enabled
+        self.secondary_min_quality_ratio = max(0.0, min(1.0, secondary_min_quality_ratio))
+        self.enable_role_secondary_search = enable_role_secondary_search
+        self.comparison_mode = comparison_mode
 
     @property
     def provider_signature(self) -> str:
         names = [p.name for p in self.fallback_providers]
-        return ",".join(names) if names else "direct-only"
+        base = ",".join(names) if names else "direct-only"
+        flags: list[str] = []
+        if self.enable_role_secondary_search:
+            flags.append("role2")
+        if self.comparison_mode:
+            flags.append("cmp")
+        if not self.secondary_search_enabled:
+            flags.append("nosec")
+        return f"{base}|{'+'.join(flags)}" if flags else base
 
     @property
     def has_fallback_providers(self) -> bool:
@@ -539,7 +766,7 @@ class CompositeSearchEngine:
                 code="unsupported",
                 message=(
                     "No search provider is configured. Supply `source.search_url` in the request "
-                    "or configure SEARCH_PROVIDER_URL, BRAVE_SEARCH_API_KEY, or TAVILY_API_KEY."
+                    "or configure SEARCH_PROVIDER_URL, BRAVE_SEARCH_API_KEY, TAVILY_API_KEY, or EXA_API_KEY."
                 ),
                 status_code=501,
             )
@@ -549,17 +776,19 @@ class CompositeSearchEngine:
         collected: list[CandidateDocument] = []
         errors: list[str] = []
         succeeded_any = False
+        providers_called: list[str] = []
+        stop_reason = "exhausted"
 
-        for provider in providers:
+        for idx_p, provider in enumerate(providers):
+            providers_called.append(provider.name)
             use_role_pass = (
-                role_query != base_query
+                self.enable_role_secondary_search
+                and role_query != base_query
                 and provider.name != "direct_search_url"
             )
             if use_role_pass:
                 base_limit = max(10, (cap * 3) // 5)
                 role_limit = max(10, cap // 2)
-                # Query with the original query AND role-expanded query so role-specific
-                # authoritative pages aren't starved when the base query hits the cap.
                 items, err = await self._run_provider(provider, base_query, limit=base_limit, account=account)
                 if err is None:
                     succeeded_any = True
@@ -571,8 +800,6 @@ class CompositeSearchEngine:
                     extra, _ = await self._run_provider(
                         provider, role_query, limit=role_limit, account=account
                     )
-                    # Interleave base and role-expanded candidates so role-specific
-                    # pages aren't truncated off the tail when deduplicating to `cap`.
                     interleaved: list[CandidateDocument] = []
                     for idx in range(max(len(items), len(extra))):
                         if idx < len(items):
@@ -588,14 +815,42 @@ class CompositeSearchEngine:
                 else:
                     errors.append(err)
 
-            # Merge fallback providers when the primary provider returns too few unique results
-            # (never discards useful candidates from the earlier provider).
             deduped = deduplicate_candidates(collected, limit=cap)
             min_target = min(cap, self.min_candidates_before_stop)
-            if len(deduped) >= min_target:
+            has_more = idx_p + 1 < len(providers)
+
+            if self.comparison_mode and has_more:
+                stop_reason = "comparison_mode"
+                continue
+
+            if not self.secondary_search_enabled and succeeded_any and deduped:
+                stop_reason = "secondary_disabled"
+                logger.info(
+                    "Search completed providers=%s raw=%d deduped=%d reason=%s",
+                    providers_called, len(collected), len(deduped), stop_reason,
+                )
                 return deduped
 
+            sufficient, reason = _assess_pool_quality(
+                deduped,
+                min_target=min_target,
+                min_quality_ratio=self.secondary_min_quality_ratio,
+                processed_query=processed_query,
+            )
+            if sufficient:
+                stop_reason = reason
+                logger.info(
+                    "Search completed providers=%s raw=%d deduped=%d reason=%s",
+                    providers_called, len(collected), len(deduped), stop_reason,
+                )
+                return deduped
+            stop_reason = reason
+
         deduped = deduplicate_candidates(collected, limit=cap)
+        logger.info(
+            "Search completed providers=%s raw=%d deduped=%d reason=%s",
+            providers_called, len(collected), len(deduped), stop_reason,
+        )
         if deduped:
             return deduped
 

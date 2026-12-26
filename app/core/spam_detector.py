@@ -7,6 +7,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
+from app.core.trust_scorer import analyze_source_authenticity
+
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 _CLICKBAIT_RE = re.compile(
     r"\b(you won'?t believe|shocking|secret trick|must read|mind[- ]?blowing|"
@@ -129,11 +131,21 @@ class SpamDetector:
             score += 0.08
             signals.append("thin_snippet")
 
-        # 6. Suspicious URL redirect / affiliate query parameters
+        # 6. Suspicious URL redirect / affiliate query parameters or deceptive host/wrapper
         parsed = urlparse(url)
         if _SUSPICIOUS_QUERY_RE.search(parsed.query or ""):
             score += 0.20
             signals.append("suspicious_url_params")
+        auth = analyze_source_authenticity(url, title=title, snippet=snippet)
+        if auth.kind == "lookalike_suspicious":
+            score += 0.26
+            signals.append("deceptive_lookalike")
+        elif auth.kind == "wrapper":
+            score += 0.18
+            signals.append("proxy_wrapper")
+        elif auth.kind == "shortener":
+            score += 0.15
+            signals.append("url_shortener")
 
         # 7. Title/snippet mismatch (only flag when both are substantive and share no 4-char stem)
         title_stems = {t[:4].lower() for t in _TOKEN_RE.findall(title) if len(t) >= 4}

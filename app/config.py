@@ -61,15 +61,24 @@ class Settings(BaseSettings):
     rank_weight_spam_penalty: float = Field(default=0.35, ge=0.0)
 
     # Optional fallback search provider (no API key required for direct source.search_url)
-    search_provider: Literal["auto", "none", "generic_json", "brave", "tavily"] = "auto"
+    search_provider: Literal["auto", "none", "generic_json", "brave", "tavily", "exa"] = "auto"
     search_provider_url: str | None = None
     search_provider_query_param: str = "q"
+
+    # Secondary discovery & cost/latency guardrails
+    secondary_search_enabled: bool = True
+    secondary_search_min_candidates: int = Field(default=5, ge=1, le=30)
+    secondary_search_min_quality_ratio: float = Field(default=0.40, ge=0.0, le=1.0)
+    secondary_search_timeout_seconds: float = Field(default=6.0, gt=0.0, le=60.0)
+    role_secondary_search_enabled: bool = False
+    exa_comparison_enabled: bool = False
 
     # Optional external API keys (never required for core functionality)
     openai_api_key: str | None = Field(default=None, repr=False)
     gemini_api_key: str | None = Field(default=None, repr=False)
     brave_search_api_key: str | None = Field(default=None, repr=False)
     tavily_api_key: str | None = Field(default=None, repr=False)
+    exa_api_key: str | None = Field(default=None, repr=False)
 
     def resolve_path(self, path: Path) -> Path:
         """Resolve a configured path relative to the project root if not absolute."""

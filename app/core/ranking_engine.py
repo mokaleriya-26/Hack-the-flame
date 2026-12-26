@@ -15,7 +15,7 @@ from app.core.freshness_checker import DefaultFreshnessChecker
 from app.core.query_processor import ProcessedQuery
 from app.core.search_engine import CandidateDocument
 from app.core.spam_detector import SpamDetector
-from app.core.trust_scorer import TrustScorer
+from app.core.trust_scorer import TrustScorer, analyze_source_authenticity
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 _QUALITY_EVIDENCE_RE = re.compile(
@@ -152,16 +152,28 @@ def _simple_stem(word: str) -> str:
 
 def _url_path_tokens_text(url: str) -> str:
     parsed = urlparse(url)
-    path = re.sub(r"[^A-Za-z0-9]+", " ", parsed.path or "")
-    return path.strip()
+    path = re.sub(r"[^A-Za-z0-9]+", " ", parsed.path or "").strip()
+    if not path:
+        return ""
+    # Also emit alpha/digit boundary splits (e.g. `rfc9110` -> `rfc 9110`, `iso27001` -> `iso 27001`)
+    # while preserving the original joined token for exact identifier matching.
+    split = re.sub(r"([A-Za-z])(\d)", r"\1 \2", path)
+    split = re.sub(r"(\d)([A-Za-z])", r"\1 \2", split)
+    if split != path:
+        return f"{path} {split}"
+    return path
 
 
 def _official_domain_match_boost(processed: ProcessedQuery, candidate: CandidateDocument) -> float:
     """Boost official/primary product domains when the query names an entity/brand.
 
     Only applied when the candidate already matches the base query (never blindly
-    promotes an irrelevant official page).
+    promotes an irrelevant official page, lookalike, wrapper, mirror, or shortener).
     """
+    auth = analyze_source_authenticity(candidate.url, title=candidate.title, snippet=candidate.snippet)
+    if auth.kind in {"lookalike_suspicious", "wrapper", "mirror", "shortener"}:
+        return 0.0
+
     parsed = urlparse(candidate.url)
     hostname = (parsed.hostname or "").lower().rstrip(".")
     if hostname.startswith("www."):
@@ -194,6 +206,9 @@ def _official_domain_match_boost(processed: ProcessedQuery, candidate: Candidate
     if primary_label in query_brand_tokens:
         if subdomains & _OFFICIAL_DOCS_SUBDOMAINS:
             return 0.16
+        return 0.10
+    # Authentic open-source/project docs hosted on a matching subdomain (e.g. project.example.io).
+    if subdomains & query_brand_tokens:
         return 0.10
     return 0.0
 
@@ -364,13 +379,25 @@ class BM25RankingEngine:
                 if not all(re.search(rf"(?<!\d){re.escape(nid)}(?!\d)", haystack_num) for nid in query_num_ids):
                     bm25_score = round(bm25_score * 0.65, 4)
 
+            trust = self.trust_scorer.score(
+                url=candidate.url,
+                title=candidate.title,
+                snippet=candidate.snippet,
+                published_date=candidate.published_date,
+            )
+            auth = analyze_source_authenticity(
+                candidate.url,
+                title=candidate.title,
+                snippet=candidate.snippet,
+            )
+
             if processed_query.expanded_terms and has_query_match:
                 role_cov, role_matches = _role_relevance_score(processed_query.expanded_terms, role_text_lower)
                 raw_role_score = 0.55 * role_cov + 0.45 * norm_role_bm25[idx]
-                # When a query specifies explicit numeric identifiers (e.g., RFC 9110),
-                # damp role boost by base query relevance so tangential pages with buzzwords
-                # cannot hijack #1 over an exact primary specification.
-                if query_num_ids:
+                # Damp role boost when (a) the query names explicit numeric IDs (e.g. RFC 9110) or
+                # (b) a non-official page barely matches the base query (prevents buzzword hijacking),
+                # while keeping full role differentiation for authentic docs and open-ended queries.
+                if query_num_ids or (not auth.is_canonical_official and bm25_score < 0.45):
                     role_score = round(raw_role_score * (0.45 + 0.55 * bm25_score), 4)
                 else:
                     role_score = round(raw_role_score, 4)
@@ -383,19 +410,12 @@ class BM25RankingEngine:
                 base_official = _official_domain_match_boost(processed_query, candidate)
                 if base_official > 0.0:
                     # Do not blindly boost unrelated pages on an official domain (e.g. a press release
-                    # that only mentions the brand name). Require substantive query relevance and, when
-                    # a role is specified, at least some role match for the full docs-subdomain bonus.
-                    if bm25_score >= 0.45 and (not processed_query.expanded_terms or role_score > 0.0):
+                    # that only mentions the brand name). Give full boost on strong direct query matches
+                    # or when the candidate also matches the active role focus.
+                    if bm25_score >= 0.80 or (bm25_score >= 0.45 and (not processed_query.expanded_terms or role_score > 0.0)):
                         official_boost = base_official
                     elif bm25_score >= 0.65:
                         official_boost = round(base_official * 0.4, 4)
-
-            trust = self.trust_scorer.score(
-                url=candidate.url,
-                title=candidate.title,
-                snippet=candidate.snippet,
-                published_date=candidate.published_date,
-            )
             freshness = self.freshness_checker.assess(
                 content=doc_text,
                 declared_date=candidate.published_date,
@@ -433,6 +453,19 @@ class BM25RankingEngine:
             )
             title_topic_boost = 0.14 if (title_cov >= 0.50 and (query_num_ids or not processed_query.expanded_terms)) else 0.0
 
+            # Prefer canonical originals over unofficial mirrors when both substantially match the query.
+            # Never promotes an irrelevant canonical source (requires bm25_score >= 0.45).
+            authenticity_adj = 0.0
+            if bm25_score >= 0.45:
+                if auth.is_canonical_official:
+                    authenticity_adj = 0.08
+                elif auth.kind == "mirror":
+                    authenticity_adj = -0.08
+
+            # Keep suspicious lookalikes/wrappers/shorteners from beating clean primary/relevant
+            # results via freshness, role, or quality noise.
+            if auth.kind == "lookalike_suspicious":
+                eff_w_trust = min(eff_w_trust, w.trust * 0.5)
             final_score = (
                 eff_w_rel * bm25_score
                 + eff_w_role * role_score
@@ -442,6 +475,7 @@ class BM25RankingEngine:
                 + w.phrase * phrase_score
                 + official_boost
                 + title_topic_boost
+                + authenticity_adj
                 - w.spam_penalty * spam.spam_score
             )
             if not has_query_match:
@@ -478,6 +512,7 @@ class BM25RankingEngine:
                     "official_domain": official_boost,
                     "title_topic": title_topic_boost,
                     "spam": spam.spam_score,
+                    "authenticity": 1.0 if auth.is_canonical_official else 0.0 if auth.is_suspicious else 0.5,
                 },
             )
             sort_key = (-final_score, -trust.score, candidate.canonical_url or candidate.url)
