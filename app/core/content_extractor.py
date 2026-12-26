@@ -62,11 +62,12 @@ _STOPWORDS = frozenset(
 _BOILERPLATE_HEADING_RE = re.compile(
     r"\b(article\s+sources|sources|references|bibliography|further\s+reading|"
     r"related\s+(?:articles?|posts?|topics?|links?|reading|content)|see\s+also|"
-    r"about\s+the\s+author|author\s+bio|contributor|posted\s+by|table\s+of\s+contents|"
+    r"about\s+the\s+author|author\s+bio|contributor|posted\s+by|written\s+by|table\s+of\s+contents|"
     r"share\s+this|why\s+does\s+it\s+matter|cookie\s+(?:policy|settings)|newsletter|subscribe|"
     r"follow\s+us|disclaimer|copyright|legal\s+notice\s+footer|more\s+from|"
     r"what\s+next|fine\s+print|we'?re\s+sorry|real\s+learning\s+for|"
-    r"case\s+snapshot|frequently\s+asked\s+questions|recommended\s+reading)\b",
+    r"get\s+started|ready\s+to\s+get\s+started|book\s+a\s+demo|contact\s+sales|sign\s+up|"
+    r"case\s+snapshot|frequently\s+asked\s+questions|faq|recommended\s+reading)\b",
     re.IGNORECASE,
 )
 _QUERY_FIN_STMT_RE = re.compile(

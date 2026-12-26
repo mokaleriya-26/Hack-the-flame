@@ -110,8 +110,11 @@ def _shared_tail_topic(clause_a: str, clause_b: str) -> str:
     toks_b = clause_b.strip().split()
     tail_words: list[str] = []
     for word in reversed(toks_b):
-        cleaned = word.strip("?,.;:()").lower()
-        if _IDENTIFIER_RE.fullmatch(word.strip("?,.;:()")) or word[:1].isupper() and len(tail_words) >= 1:
+        cleaned_raw = word.strip("?,.;:()")
+        cleaned = cleaned_raw.lower()
+        if not cleaned_raw:
+            continue
+        if _IDENTIFIER_RE.fullmatch(cleaned_raw) or cleaned_raw[:1].isupper():
             break
         if cleaned in _STOPWORDS or cleaned.isdigit():
             if tail_words:
@@ -119,10 +122,34 @@ def _shared_tail_topic(clause_a: str, clause_b: str) -> str:
             continue
         if cleaned in toks_a:
             break
-        tail_words.append(word.strip("?,.;:"))
+        tail_words.append(cleaned_raw)
         if len(tail_words) >= 3:
             break
     return " ".join(reversed(tail_words))
+
+
+def _shared_predicate_context(clause_a: str, clause_b: str) -> str:
+    """Recover a leading shared predicate from clause A (e.g. 'river flows past') when clause B is entity-only."""
+    toks_b = set(_meaningful_tokens(clause_b))
+    head_words: list[str] = []
+    for word in clause_a.strip().split():
+        cleaned = word.strip("?,.;:()")
+        low = cleaned.lower()
+        if not cleaned:
+            continue
+        if _LEAD_QUESTION_RE.match(f"{low} "):
+            continue
+        # Stop at the first capitalized entity word (after the start) or formal identifier.
+        if _IDENTIFIER_RE.fullmatch(cleaned) or (head_words and cleaned[:1].isupper()):
+            break
+        if cleaned[:1].isupper() and not head_words and low not in _STOPWORDS:
+            break
+        if low in _STOPWORDS or low in toks_b:
+            continue
+        head_words.append(cleaned)
+        if len(head_words) >= 4:
+            break
+    return " ".join(head_words)
 
 
 def _make_subquery(raw_text: str, *, reason: str, shared_context: str = "") -> SubQuery | None:
@@ -220,9 +247,12 @@ class LightweightQueryPlanner:
             if has_conj or len(entities) >= 2:
                 parts = [p.strip() for p in _AND_CLAUSE_RE.split(primary) if p.strip()]
                 if len(parts) >= 2:
+                    shared_head = _shared_predicate_context(parts[0], parts[1]) if len(entities) >= 2 else ""
+                    shared_tail = _shared_tail_topic(parts[0], parts[1])
                     candidate_sqs: list[SubQuery] = []
-                    for part in parts:
-                        sq = _make_subquery(part, reason="multi_fact_clause")
+                    for i, part in enumerate(parts):
+                        ctx = shared_tail if i == 0 else shared_head
+                        sq = _make_subquery(part, reason="multi_fact_clause", shared_context=ctx)
                         if sq and sq.query.lower() != primary.lower():
                             candidate_sqs.append(sq)
                     if len(candidate_sqs) >= 2:
@@ -253,15 +283,39 @@ class LightweightQueryPlanner:
         )
 
 
+def _extract_subject_terms(text: str) -> list[str]:
+    """Return distinctive capitalized entity terms that must appear to count a subquery as covered."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for match in _LEGAL_CASE_RE.findall(text or ""):
+        for tok in _meaningful_tokens(match):
+            if tok not in seen:
+                seen.add(tok)
+                out.append(tok)
+    for word in re.findall(r"\b[A-Z][A-Za-z0-9'’-]{2,}\b", text or ""):
+        low = word.lower().strip("'’-")
+        if low in _STOPWORDS or low in seen:
+            continue
+        seen.add(low)
+        out.append(low)
+    return out
+
+
 def is_subquery_covered(subquery: SubQuery, candidates: list) -> bool:
     """Return True when at least one candidate clearly covers the subquery's entities/identifiers and terms."""
     if not candidates:
         return False
     ident_lowers = [i.lower() for i in subquery.identifiers]
+    subject_terms = _extract_subject_terms(subquery.query)
     focus = [t.lower() for t in subquery.focus_terms]
     for cand in candidates:
         hay = f"{getattr(cand, 'title', '')} {getattr(cand, 'url', '')} {getattr(cand, 'snippet', '')}".lower()
         if ident_lowers and not all(ident in hay or re.sub(r"[\s-]+", "", ident) in re.sub(r"[\s-]+", "", hay) for ident in ident_lowers):
+            continue
+        # Require distinctive entity/subject terms (e.g. 'boston' AND 'college') so a page
+        # matching only the shared predicate ('river flows past') never counts as covering a
+        # completely different entity.
+        if subject_terms and not all(st in hay for st in subject_terms):
             continue
         if not focus:
             return True

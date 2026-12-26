@@ -51,10 +51,12 @@ _LABELED_DATE_CUE_RE = re.compile(
 # Canonical typed date extraction (label -> normalized type).
 _TYPED_DATE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("effective_date", re.compile(r"\b(?:effective\s+date|effective|with\s+effect\s+from|takes?\s+effect(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
+    ("release_date", re.compile(r"\b(?:release\s+date|released(?:\s+on)?|initial\s+release(?:\s+date)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
     ("publication_date", re.compile(r"\b(?:publication\s+date|published(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
     ("updated", re.compile(r"\b(?:updated(?:\s+on)?|last\s+updated)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
     ("last_modified", re.compile(r"\b(?:last\s+modified|modified(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
     ("amended", re.compile(r"\b(?:amended(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
+    ("archived_date", re.compile(r"\b(?:archived(?:\s+on)?|archive\s+date|snapshot\s+date)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
     ("superseded", re.compile(r"\b(?:superseded(?:\s+on|\s+by)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
     ("suspended", re.compile(r"\b(?:suspended(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
     ("repealed", re.compile(r"\b(?:repealed(?:\s+on)?)\s*[:\-]?\s*([^\n.;]{4,35})", re.I)),
@@ -219,7 +221,9 @@ class DefaultFreshnessChecker:
             d for d in labeled_dates.get("effective_date", [])
             if date.fromisoformat(d) > today
         ]
+        release_candidates = labeled_dates.get("release_date", [])
         published_candidates = labeled_dates.get("publication_date", [])
+        archived_candidates = labeled_dates.get("archived_date", [])
 
         active_amended_dates = [
             d for d in labeled_dates.get("amended", [])
@@ -229,6 +233,8 @@ class DefaultFreshnessChecker:
             effective_date = max(active_effective_dates)
         elif active_amended_dates and (not parsed_declared or max(active_amended_dates) > parsed_declared):
             effective_date = max(active_amended_dates)
+        elif release_candidates and not parsed_declared:
+            effective_date = max(release_candidates)
         elif parsed_declared:
             effective_date = parsed_declared
         elif published_candidates:
@@ -239,10 +245,12 @@ class DefaultFreshnessChecker:
             effective_date = parsed_modified
         elif future_effective_dates:
             effective_date = min(future_effective_dates)
+        elif is_historical and archived_candidates:
+            effective_date = max(archived_candidates)
         elif is_historical:
             effective_date = parsed_content
         else:
-            # Avoid promoting an incidental body-text date (e.g., "founded in 1995")
+            # Avoid promoting an incidental body-text or archive-only date
             # to the document's publication/effective date when no label or metadata exists.
             effective_date = None
 

@@ -315,11 +315,29 @@ def _build_explanation(
 
 
 _DOC_VERSION_PATH_RE = re.compile(r"^(.*?/docs?/)(\d+(?:\.\d+)?)(/.*|$)", re.IGNORECASE)
+_ROOT_VERSION_PATH_RE = re.compile(r"^(/[a-z]{2}/|/)(\d+(?:\.\d+)?)(/.*|$)", re.IGNORECASE)
 _DRAFT_SPEC_URL_RE = re.compile(r"/draft-[a-z0-9-]+", re.IGNORECASE)
 _FINAL_RFC_URL_RE = re.compile(r"/rfc/rfc\d{3,5}(?:\.html|\.pdf)?$", re.IGNORECASE)
 _CHRONOLOGY_QUERY_RE = re.compile(r"\b(release|releases|chronology|history|lts|initial|minor|series|timeline|latest|newest)\b", re.IGNORECASE)
 _CHRONOLOGY_URL_RE = re.compile(r"/(?:releases?|chronology|changes|download|events)(?:/|\.html|$)", re.IGNORECASE)
 _BLOG_INDEX_URL_RE = re.compile(r"/blog/all/?$", re.IGNORECASE)
+_OFFICIAL_DOC_PATH_RE = re.compile(r"/(?:docs?|reference|manual|specification|api)(?:/|$)", re.IGNORECASE)
+_BLOG_PATH_RE = re.compile(r"/blog/", re.IGNORECASE)
+
+
+def _extract_doc_version(url: str) -> tuple[str, str, str] | None:
+    """Return `(host, prefix, version_str)` for versioned doc URLs (e.g. `/docs/18/`, `docs.python.org/3.12/`)."""
+    p = urlparse(url or "")
+    host = (p.hostname or "").lower().lstrip("www.")
+    path = p.path or ""
+    m = _DOC_VERSION_PATH_RE.match(path)
+    if m:
+        return host, m.group(1).lower(), m.group(2)
+    if host.startswith(("docs.", "doc.", "developer.", "developers.")):
+        rm = _ROOT_VERSION_PATH_RE.match(path)
+        if rm:
+            return host, rm.group(1).lower(), rm.group(2)
+    return None
 
 
 def _version_tuple(raw: str) -> tuple[int, ...]:
@@ -329,15 +347,14 @@ def _version_tuple(raw: str) -> tuple[int, ...]:
 def _latest_doc_versions_by_prefix(candidates: list[CandidateDocument]) -> dict[tuple[str, str], tuple[int, ...]]:
     latest: dict[tuple[str, str], tuple[int, ...]] = {}
     for c in candidates:
-        p = urlparse(c.url or "")
-        host = (p.hostname or "").lower().lstrip("www.")
-        m = _DOC_VERSION_PATH_RE.match(p.path or "")
-        if not m:
+        extracted = _extract_doc_version(c.url or "")
+        if not extracted:
             continue
-        ver = _version_tuple(m.group(2))
+        host, prefix, ver_str = extracted
+        ver = _version_tuple(ver_str)
         if not ver:
             continue
-        key = (host, m.group(1).lower())
+        key = (host, prefix)
         if key not in latest or ver > latest[key]:
             latest[key] = ver
     return latest
@@ -499,13 +516,12 @@ class BM25RankingEngine:
             # prefer final RFCs over drafts, and prefer chronology/release pages over /blog/all.
             version_adj = 0.0
             parsed_c = urlparse(candidate.url or "")
-            host_c = (parsed_c.hostname or "").lower().lstrip("www.")
             path_c = parsed_c.path or ""
-            vm = _DOC_VERSION_PATH_RE.match(path_c)
-            if vm:
-                c_ver_str = vm.group(2)
+            ver_info = _extract_doc_version(candidate.url or "")
+            if ver_info:
+                host_c, prefix_c, c_ver_str = ver_info
                 c_ver = _version_tuple(c_ver_str)
-                max_ver = latest_doc_versions.get((host_c, vm.group(1).lower()))
+                max_ver = latest_doc_versions.get((host_c, prefix_c))
                 if max_ver and c_ver < max_ver and c_ver_str not in processed_query.normalized_query:
                     version_adj -= 0.14
             if has_final_rfc and not wants_draft and _DRAFT_SPEC_URL_RE.search(path_c):
@@ -515,6 +531,13 @@ class BM25RankingEngine:
                     version_adj += 0.08
                 elif _BLOG_INDEX_URL_RE.search(path_c):
                     version_adj -= 0.10
+            if processed_query.role and has_query_match and not wants_chronology:
+                role_l = processed_query.role.lower()
+                if any(k in role_l for k in ("engineer", "developer", "security", "sre", "architect")):
+                    if _OFFICIAL_DOC_PATH_RE.search(path_c):
+                        version_adj += 0.05
+                    elif _BLOG_PATH_RE.search(path_c) and "blog" not in processed_query.normalized_query.lower():
+                        version_adj -= 0.04
 
             # Keep suspicious lookalikes/wrappers/shorteners from beating clean primary/relevant
             # results via freshness, role, or quality noise.

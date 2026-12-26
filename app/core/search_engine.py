@@ -687,26 +687,46 @@ def _lacks_role_diversity(
     deduped: list[CandidateDocument],
     processed_query: ProcessedQuery,
 ) -> bool:
-    """Return True when top results collapse onto a single narrow topic (e.g. pricing-only) for a non-finance role."""
+    """Return True when top results collapse onto a single narrow topic mismatched to the active role."""
     if not processed_query.role or not processed_query.expanded_terms or len(deduped) < 2:
         return False
     role_l = processed_query.role.lower()
-    if not any(k in role_l for k in ("engineer", "developer", "backend", "software", "architect", "devops", "sre", "security", "infosec", "appsec", "ciso", "compliance")):
-        return False
+    is_security = any(k in role_l for k in ("security", "infosec", "appsec", "ciso", "compliance"))
+    is_engineering = any(k in role_l for k in ("engineer", "developer", "backend", "software", "architect", "devops", "sre"))
+    is_commercial = any(k in role_l for k in ("sales", "finance", "financial", "billing", "procurement", "buyer", "pricing", "cfo"))
     top = deduped[:5]
-    # Detect pricing-only collapse on engineering/security queries.
-    pricing_like = sum(
-        1 for c in top
-        if re.search(r"/(?:pricing|plans|billing|cost)(?:/|$|\?)", (c.url or "").lower())
-        or "pricing" in (c.title or "").lower()
-    )
-    if pricing_like >= max(2, len(top) - 1):
-        # Ensure we don't already have limits/security/isolation docs in the top pool.
-        has_role_hit = any(
-            any(term in f"{c.url} {c.title}".lower() for term in ("limits", "quota", "runtime", "security", "isolation", "sandbox", "advisory", "cve"))
-            for c in top
+
+    if is_security or is_engineering:
+        pricing_like = sum(
+            1 for c in top
+            if re.search(r"/(?:pricing|plans|billing|cost)(?:/|$|\?)", (c.url or "").lower())
+            or "pricing" in (c.title or "").lower()
         )
-        return not has_role_hit
+        if pricing_like >= max(2, len(top) - 1):
+            # Security roles specifically require security/isolation/advisory docs (not just runtime/limits).
+            role_markers = (
+                ("security", "isolation", "sandbox", "advisory", "cve", "compliance", "vulnerability")
+                if is_security
+                else ("limits", "quota", "runtime", "specification", "documentation", "latency", "benchmark")
+            )
+            has_role_hit = any(
+                any(term in f"{c.url} {c.title}".lower() for term in role_markers)
+                for c in top
+            )
+            return not has_role_hit
+
+    if is_commercial:
+        docs_like = sum(
+            1 for c in top
+            if re.search(r"/(?:docs?|reference|security|limits|runtime|architecture)(?:/|$|\?)", (c.url or "").lower())
+        )
+        if docs_like >= max(2, len(top) - 1):
+            has_commercial_hit = any(
+                any(term in f"{c.url} {c.title}".lower() for term in ("pricing", "plans", "billing", "enterprise", "cost", "tier", "quote"))
+                for c in top
+            )
+            return not has_commercial_hit
+
     return False
 
 
@@ -956,7 +976,15 @@ class CompositeSearchEngine:
                         if sq_err is None and sq_items:
                             for it in sq_items:
                                 it.metadata.setdefault("retrieval_step", "subquery")
-                            collected.extend(sq_items)
+                            # Interleave subquery recoveries with primary results so multi-hop
+                            # evidence is never truncated off past `cap`.
+                            interleaved_mh: list[CandidateDocument] = []
+                            for idx_m in range(max(len(collected), len(sq_items))):
+                                if idx_m < len(collected):
+                                    interleaved_mh.append(collected[idx_m])
+                                if idx_m < len(sq_items):
+                                    interleaved_mh.append(sq_items[idx_m])
+                            collected = interleaved_mh
                     deduped_result = deduplicate_candidates(collected, limit=cap)
                     stop_reason = f"{stop_reason}+multihop({len(missing_sqs)})"
 
