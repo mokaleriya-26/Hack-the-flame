@@ -163,6 +163,18 @@ def analyze_source_authenticity(
     sub, reg, _ = _split_host(host)
     text = f"{title} {snippet}".strip()
 
+    # 0. Reject URLs carrying embedded userinfo/credentials (`user@host`).
+    if parsed.username is not None or parsed.password is not None:
+        return SourceAuthenticity(
+            kind="low_value",
+            registrable_domain=reg,
+            subdomain=sub,
+            is_canonical_official=False,
+            is_suspicious=True,
+            trust_delta=-0.20,
+            reasons=["URL contains embedded userinfo/credentials; prefer canonical source."],
+        )
+
     # 1. URL shorteners cannot establish primary provenance on their own.
     if reg in _SHORTENER_DOMAINS or host in _SHORTENER_DOMAINS:
         return SourceAuthenticity(

@@ -323,6 +323,11 @@ _CHRONOLOGY_URL_RE = re.compile(r"/(?:releases?|chronology|changes|download|even
 _BLOG_INDEX_URL_RE = re.compile(r"/blog/all/?$", re.IGNORECASE)
 _OFFICIAL_DOC_PATH_RE = re.compile(r"/(?:docs?|reference|manual|specification|api)(?:/|$)", re.IGNORECASE)
 _BLOG_PATH_RE = re.compile(r"/blog/", re.IGNORECASE)
+_NON_EN_LOCALE_PATH_RE = re.compile(
+    r"^/(?:ar|bg|ca|cs|da|de|el|es|fa|fi|fr|he|hi|hr|hu|id|it|ja|ko|nl|no|pl|pt|pt-br|ro|ru|sk|sl|sv|th|tr|uk|vi|zh|zh-cn|zh-tw)(?:/|$)",
+    re.IGNORECASE,
+)
+_EDITION_YEAR_RE = re.compile(r"(?<!\d)(20[1-3]\d)(?!\d)")
 
 
 def _extract_doc_version(url: str) -> tuple[str, str, str] | None:
@@ -412,6 +417,30 @@ class BM25RankingEngine:
         has_final_rfc = any(_FINAL_RFC_URL_RE.search((c.url or "").lower()) for c in candidates)
         wants_draft = "draft" in processed_query.normalized_query.lower()
         wants_chronology = bool(_CHRONOLOGY_QUERY_RE.search(processed_query.normalized_query))
+
+        # Edition-year preference for recency queries that do not pin a specific year.
+        max_edition_year: int | None = None
+        query_has_year = bool(_EDITION_YEAR_RE.search(processed_query.normalized_query))
+        if processed_query.prefers_freshness and not processed_query.is_historical and not query_has_year:
+            ref_year = (self.reference_date or date.today()).year
+            years_found: list[int] = []
+            for c in candidates:
+                for y_str in _EDITION_YEAR_RE.findall(f"{c.url} {c.title}"):
+                    y_val = int(y_str)
+                    if 2010 <= y_val <= ref_year + 1:
+                        years_found.append(y_val)
+            if len(set(years_found)) >= 2:
+                max_edition_year = max(years_found)
+
+        # Track official hosts that have at least one unprefixed / `/en/` English candidate.
+        hosts_with_en: set[str] = set()
+        query_is_ascii = processed_query.normalized_query.isascii()
+        if query_is_ascii:
+            for c in candidates:
+                pc = urlparse(c.url or "")
+                hc = (pc.hostname or "").lower().lstrip("www.")
+                if hc and not _NON_EN_LOCALE_PATH_RE.match(pc.path or ""):
+                    hosts_with_en.add(hc)
 
         for idx, candidate in enumerate(candidates):
             path_text = _url_path_tokens_text(candidate.url)
@@ -538,6 +567,22 @@ class BM25RankingEngine:
                         version_adj += 0.05
                     elif _BLOG_PATH_RE.search(path_c) and "blog" not in processed_query.normalized_query.lower():
                         version_adj -= 0.04
+
+            # Prefer latest edition year when query asks for newest/latest without specifying a year.
+            if max_edition_year is not None and has_query_match:
+                cand_years = [int(y) for y in _EDITION_YEAR_RE.findall(f"{candidate.url} {candidate.title}") if 2010 <= int(y) <= max_edition_year]
+                if cand_years:
+                    cand_max = max(cand_years)
+                    if cand_max == max_edition_year:
+                        version_adj += 0.06
+                    else:
+                        version_adj -= 0.06
+
+            # Prefer unprefixed / English URLs over non-English localized paths on the same host
+            # when the query is ASCII/English and an English counterpart exists.
+            host_lc = (parsed_c.hostname or "").lower().lstrip("www.")
+            if query_is_ascii and host_lc in hosts_with_en and _NON_EN_LOCALE_PATH_RE.match(path_c):
+                version_adj -= 0.08
 
             # Keep suspicious lookalikes/wrappers/shorteners from beating clean primary/relevant
             # results via freshness, role, or quality noise.

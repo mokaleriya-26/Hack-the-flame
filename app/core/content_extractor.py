@@ -1349,6 +1349,42 @@ class StructuredContentExtractor:
             return slices, warnings, meta
 
         text = page.body.decode(page.encoding or "utf-8", errors="replace").strip()
+        # SEC EDGAR full-submission `.txt` bundles wrap the primary HTML/iXBRL filing inside
+        # `<SEC-DOCUMENT>...<DOCUMENT>...<TEXT><html>...</html></TEXT></DOCUMENT>`.
+        if "<SEC-DOCUMENT>" in text[:512] or "<DOCUMENT>" in text[:4096]:
+            doc_match = re.search(
+                r"<TEXT>\s*(?:<XBRL>\s*)?((?:<!DOCTYPE\s+html|<html\b).*?</html>)",
+                text,
+                re.IGNORECASE | re.DOTALL,
+            )
+            if doc_match:
+                embedded_html = doc_match.group(1).encode("utf-8", errors="replace")
+                html_page = FetchedPage(
+                    url=page.url,
+                    final_url=page.final_url,
+                    status_code=page.status_code,
+                    content_type="text/html; charset=utf-8",
+                    body=embedded_html,
+                    encoding="utf-8",
+                    last_modified=page.last_modified,
+                    from_cache=page.from_cache,
+                    requires_browser=page.requires_browser,
+                    login_detected=page.login_detected,
+                    used_browser=page.used_browser,
+                    notes=list(page.notes),
+                )
+                slices, html_warnings, doc_date, title = self._extract_html(html_page)
+                warnings.extend(html_warnings)
+                meta = SourceMetadata(
+                    url=page.final_url,
+                    title=title,
+                    published_date=doc_date,
+                    content_type=page.content_type,
+                    status_code=page.status_code,
+                    used_browser=page.used_browser,
+                    from_cache=page.from_cache,
+                )
+                return slices, warnings, meta
         doc_date = extract_iso_date(page.last_modified) or extract_iso_date(text[:1000])
         slices = self._extract_plain_text(text, doc_date, canonical_url=normalize_url(page.final_url))
         if not slices:

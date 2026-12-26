@@ -589,7 +589,9 @@ class SafeWebpageFetcher:
             html = response.text()
             requires_browser = detect_js_shell(html)
 
-            if (requires_browser or (login_detected and session_cookie)) and self.browser_manager is not None:
+            parsed_fin = urlparse(final_url)
+            skip_browser = bool(parsed_fin.username or parsed_fin.password) or "viewcontent.cgi" in (parsed_fin.path or "").lower()
+            if (requires_browser or (login_detected and session_cookie)) and self.browser_manager is not None and not skip_browser:
                 try:
                     rendered = await self.browser_manager.render(
                         final_url,

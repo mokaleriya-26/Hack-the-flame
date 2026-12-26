@@ -84,6 +84,7 @@ class OpenService:
             page = await self.fetcher.fetch(url=request.url, account=request.account)
             extracted = self.extractor.extract_slice(page=page, slice_id=request.slice_id)
             if extracted is None:
+                logger.info("Slice not found | url=%s | slice_id=%s", request.url, request.slice_id)
                 raise SliceNotFoundError(request.slice_id)
 
         content = extracted.content
