@@ -642,6 +642,8 @@ _PRIMARY_SEEKING_TERMS = frozenset(
         "documentation", "docs", "reference", "specification", "spec", "official",
         "manual", "api", "rfc", "iso", "ieee", "cve", "statute", "regulation",
         "filing", "10-k", "10-q", "advisory", "recall",
+        "holding", "opinion", "annual", "release", "releases", "chronology",
+        "lts", "medals", "census", "laureate", "laureates", "pep",
     }
 )
 
@@ -653,21 +655,23 @@ def _assess_pool_quality(
     min_quality_ratio: float,
     processed_query: ProcessedQuery | None = None,
 ) -> tuple[bool, str]:
-    """Return `(is_sufficient, reason)` to gate secondary provider escalation."""
+    """Return `(is_sufficient, reason)` by evaluating the top 5 results (avoids dilution by ranks 6-20)."""
     if not deduped:
         return False, "empty_pool"
     if len(deduped) < min_target:
         return False, f"insufficient_candidates({len(deduped)}<{min_target})"
 
+    # Evaluate the top 5 results that actually dominate ranking and /inspect calls.
+    top = deduped[:5]
     clean_count = 0
     canonical_count = 0
-    for item in deduped:
+    for item in top:
         auth = analyze_source_authenticity(item.url, title=item.title, snippet=item.snippet)
         if not auth.is_suspicious and auth.kind != "mirror":
             clean_count += 1
         if auth.is_canonical_official:
             canonical_count += 1
-    ratio = clean_count / len(deduped)
+    ratio = clean_count / len(top)
     if clean_count == 0:
         return False, "no_clean_sources"
     if ratio < min_quality_ratio:
@@ -858,7 +862,18 @@ class CompositeSearchEngine:
                 items, err = await self._run_provider(provider, base_query, limit=cap, account=account)
                 if err is None:
                     succeeded_any = True
-                    collected.extend(items)
+                    if idx_p > 0 and collected and items:
+                        # Interleave secondary-provider recoveries (e.g. Exa) with primary
+                        # results so canonical recoveries are never truncated off past `cap`.
+                        interleaved_p: list[CandidateDocument] = []
+                        for idx_i in range(max(len(collected), len(items))):
+                            if idx_i < len(items):
+                                interleaved_p.append(items[idx_i])
+                            if idx_i < len(collected):
+                                interleaved_p.append(collected[idx_i])
+                        collected = interleaved_p
+                    else:
+                        collected.extend(items)
                 else:
                     errors.append(err)
 

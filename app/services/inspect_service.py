@@ -34,7 +34,7 @@ class InspectService:
         page_cache: SQLitePageCache | None = None,
         version_tracker: PageVersionTracker | None = None,
         max_slices: int = 200,
-        compact_outline_limit: int = 24,
+        compact_outline_limit: int = 12,
     ) -> None:
         self.fetcher = fetcher
         self.extractor = extractor

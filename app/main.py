@@ -55,6 +55,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             cfg.host,
             cfg.port,
         )
+        if cfg.app_env != "test":
+            if not cfg.sec_user_agent_contact:
+                logger.warning(
+                    "SEC_USER_AGENT_CONTACT is not configured; sec.gov EDGAR requests may return HTTP 403."
+                )
+            if not cfg.playwright_enabled:
+                logger.info(
+                    "PLAYWRIGHT_ENABLED=false; client-side JavaScript pages will return static HTML warnings."
+                )
         yield
         logger.info("Shutting down %s", cfg.app_name)
 

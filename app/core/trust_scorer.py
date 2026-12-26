@@ -39,6 +39,7 @@ _STANDARDS_DOMAIN_RE = re.compile(
     r"nist\.gov|ecfr\.gov|sec\.gov|cve\.org|mitre\.org|federalregister\.gov|congress\.gov|"
     r"peps\.python\.org|docs\.python\.org|aclanthology\.org|nobelprize\.org|"
     r"olympics\.com|fifa\.com|statcan\.gc\.ca|census\.gov|supremecourt\.gov|"
+    r"supreme\.justia\.com|tile\.loc\.gov|uscourts\.gov|nasa\.gov|jpl\.nasa\.gov|"
     r"law\.cornell\.edu|oyez\.org|iana\.org|postgresql\.org|djangoproject\.com|"
     r"go\.dev|ruby-lang\.org|sqlite\.org|developers\.cloudflare\.com)$",
     re.IGNORECASE,
@@ -46,8 +47,16 @@ _STANDARDS_DOMAIN_RE = re.compile(
 _LOW_VALUE_SOCIAL_DOMAINS = frozenset({"facebook.com", "instagram.com", "threads.com", "threads.net"})
 _LOW_VALUE_HOMEWORK_DOMAINS = frozenset({"chegg.com", "numerade.com", "brainly.com", "askfilo.com", "study.com"})
 _MIRROR_AGGREGATOR_DOMAINS = frozenset(
-    {"nina.az", "grokipedia.com", "whereig.com", "fandom.com", "unanswered.io", "rfc.dk", "sqlite.p2hp.com"}
+    {
+        "nina.az", "grokipedia.com", "whereig.com", "fandom.com", "unanswered.io",
+        "rfc.dk", "sqlite.p2hp.com", "everybodywiki.com", "quadrodemedalhas.com",
+        "versionlog.com", "devnewsletter.com", "vedantu.com", "legalclarity.org",
+        "studicata.com", "floridacourtrules.com",
+    }
 )
+_ARCHIVE_SNAPSHOT_RE = re.compile(r"(?:^web\.archive\.org/web/|^archive\.org/stream/)", re.IGNORECASE)
+_DATASET_PATH_RE = re.compile(r"^/datasets/", re.IGNORECASE)
+_USCOURTS_EDU_PATH_RE = re.compile(r"/educational-resources/", re.IGNORECASE)
 _FEED_PATH_RE = re.compile(r"(?:/feed/?$|/rss(?:\.xml)?/?$|/atom\.xml/?$)", re.IGNORECASE)
 _STAGING_HOST_RE = re.compile(r"(?:\.preview\.|^wasm-testing\.|^staging\.|^dev-preview\.)", re.IGNORECASE)
 _DRAFT_PATH_RE = re.compile(r"/(?:draft|staging|preview)/", re.IGNORECASE)
@@ -208,7 +217,37 @@ def analyze_source_authenticity(
             reasons=["Syndication RSS/XML feed rather than a focused article."],
         )
 
-    # 1c. Staging/preview/draft documentation hosts and known mirror aggregators.
+    # 1c. Archive snapshots, search-result pages, benchmark datasets, staging/draft hosts, and aggregators.
+    if _ARCHIVE_SNAPSHOT_RE.search(f"{host}{path_lower}"):
+        return SourceAuthenticity(
+            kind="mirror",
+            registrable_domain=reg,
+            subdomain=sub,
+            is_canonical_official=False,
+            is_suspicious=True,
+            trust_delta=-0.12,
+            reasons=["Archived snapshot or stream copy; prefer live canonical source."],
+        )
+    if reg == "courtlistener.com" and "q=" in (parsed.query or "").lower():
+        return SourceAuthenticity(
+            kind="low_value",
+            registrable_domain=reg,
+            subdomain=sub,
+            is_canonical_official=False,
+            is_suspicious=True,
+            trust_delta=-0.20,
+            reasons=["Search-results page rather than a direct opinion document."],
+        )
+    if reg == "huggingface.co" and _DATASET_PATH_RE.search(path_lower):
+        return SourceAuthenticity(
+            kind="mirror",
+            registrable_domain=reg,
+            subdomain=sub,
+            is_canonical_official=False,
+            is_suspicious=False,
+            trust_delta=-0.10,
+            reasons=["Secondary benchmark dataset; prefer original filing or report."],
+        )
     if _STAGING_HOST_RE.search(host) or _DRAFT_PATH_RE.search(path_lower):
         return SourceAuthenticity(
             kind="mirror",
@@ -227,11 +266,13 @@ def analyze_source_authenticity(
             is_canonical_official=False,
             is_suspicious=False,
             trust_delta=-0.10,
-            reasons=["Third-party mirror or aggregator; prefer canonical primary source."],
+            reasons=["Third-party mirror, summary, or aggregator; prefer canonical primary source."],
         )
 
-    # 1d. Supreme Court docket filings are party briefs, not judicial opinions.
-    if reg == "supremecourt.gov" and _SUPREME_DOCKET_PATH_RE.search(path_lower):
+    # 1d. Supreme Court docket filings and educational summaries are secondary to actual opinions.
+    if (reg == "supremecourt.gov" and _SUPREME_DOCKET_PATH_RE.search(path_lower)) or (
+        reg == "uscourts.gov" and _USCOURTS_EDU_PATH_RE.search(path_lower)
+    ):
         return SourceAuthenticity(
             kind="secondary_legit",
             registrable_domain=reg,
@@ -239,7 +280,7 @@ def analyze_source_authenticity(
             is_canonical_official=False,
             is_suspicious=False,
             trust_delta=-0.06,
-            reasons=["Court docket filing/brief rather than the court's opinion."],
+            reasons=["Secondary docket filing or educational summary rather than the court's opinion."],
         )
 
     # 2. Exact canonical official host check (must be exact suffix, never embedded in another domain).

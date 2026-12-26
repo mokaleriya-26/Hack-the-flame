@@ -314,6 +314,35 @@ def _build_explanation(
     return explanation[:300]
 
 
+_DOC_VERSION_PATH_RE = re.compile(r"^(.*?/docs?/)(\d+(?:\.\d+)?)(/.*|$)", re.IGNORECASE)
+_DRAFT_SPEC_URL_RE = re.compile(r"/draft-[a-z0-9-]+", re.IGNORECASE)
+_FINAL_RFC_URL_RE = re.compile(r"/rfc/rfc\d{3,5}(?:\.html|\.pdf)?$", re.IGNORECASE)
+_CHRONOLOGY_QUERY_RE = re.compile(r"\b(release|releases|chronology|history|lts|initial|minor|series|timeline|latest|newest)\b", re.IGNORECASE)
+_CHRONOLOGY_URL_RE = re.compile(r"/(?:releases?|chronology|changes|download|events)(?:/|\.html|$)", re.IGNORECASE)
+_BLOG_INDEX_URL_RE = re.compile(r"/blog/all/?$", re.IGNORECASE)
+
+
+def _version_tuple(raw: str) -> tuple[int, ...]:
+    return tuple(int(p) for p in raw.split(".") if p.isdigit())
+
+
+def _latest_doc_versions_by_prefix(candidates: list[CandidateDocument]) -> dict[tuple[str, str], tuple[int, ...]]:
+    latest: dict[tuple[str, str], tuple[int, ...]] = {}
+    for c in candidates:
+        p = urlparse(c.url or "")
+        host = (p.hostname or "").lower().lstrip("www.")
+        m = _DOC_VERSION_PATH_RE.match(p.path or "")
+        if not m:
+            continue
+        ver = _version_tuple(m.group(2))
+        if not ver:
+            continue
+        key = (host, m.group(1).lower())
+        if key not in latest or ver > latest[key]:
+            latest[key] = ver
+    return latest
+
+
 class BM25RankingEngine:
     """Combined deterministic ranker integrating BM25, role, trust, freshness, quality, and spam."""
 
@@ -362,6 +391,10 @@ class BM25RankingEngine:
 
         w = self.weights
         ranked_items: list[tuple[tuple[float, float, str], RankedDocument]] = []
+        latest_doc_versions = _latest_doc_versions_by_prefix(candidates)
+        has_final_rfc = any(_FINAL_RFC_URL_RE.search((c.url or "").lower()) for c in candidates)
+        wants_draft = "draft" in processed_query.normalized_query.lower()
+        wants_chronology = bool(_CHRONOLOGY_QUERY_RE.search(processed_query.normalized_query))
 
         for idx, candidate in enumerate(candidates):
             path_text = _url_path_tokens_text(candidate.url)
@@ -462,6 +495,27 @@ class BM25RankingEngine:
                 elif auth.kind == "mirror":
                     authenticity_adj = -0.08
 
+            # Priority 4: Prefer latest major doc version unless query requests an older version,
+            # prefer final RFCs over drafts, and prefer chronology/release pages over /blog/all.
+            version_adj = 0.0
+            parsed_c = urlparse(candidate.url or "")
+            host_c = (parsed_c.hostname or "").lower().lstrip("www.")
+            path_c = parsed_c.path or ""
+            vm = _DOC_VERSION_PATH_RE.match(path_c)
+            if vm:
+                c_ver_str = vm.group(2)
+                c_ver = _version_tuple(c_ver_str)
+                max_ver = latest_doc_versions.get((host_c, vm.group(1).lower()))
+                if max_ver and c_ver < max_ver and c_ver_str not in processed_query.normalized_query:
+                    version_adj -= 0.14
+            if has_final_rfc and not wants_draft and _DRAFT_SPEC_URL_RE.search(path_c):
+                version_adj -= 0.10
+            if wants_chronology and has_query_match:
+                if _CHRONOLOGY_URL_RE.search(path_c):
+                    version_adj += 0.08
+                elif _BLOG_INDEX_URL_RE.search(path_c):
+                    version_adj -= 0.10
+
             # Keep suspicious lookalikes/wrappers/shorteners from beating clean primary/relevant
             # results via freshness, role, or quality noise.
             if auth.kind == "lookalike_suspicious":
@@ -476,6 +530,7 @@ class BM25RankingEngine:
                 + official_boost
                 + title_topic_boost
                 + authenticity_adj
+                + version_adj
                 - w.spam_penalty * spam.spam_score
             )
             if not has_query_match:

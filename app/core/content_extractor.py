@@ -45,7 +45,7 @@ _MAX_SECTION_CHARS = 2400
 _HARD_MAX_SLICE_CHARS = 4000
 _MAX_TABLE_ROWS_PER_SLICE = 30
 _MAX_TABLE_CHARS_PER_SLICE = 4000
-_DEFAULT_COMPACT_OUTLINE_K = 24
+_DEFAULT_COMPACT_OUTLINE_K = 12
 _SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?。！？])\s+")
 
 _STOPWORDS = frozenset(
@@ -62,13 +62,29 @@ _STOPWORDS = frozenset(
 _BOILERPLATE_HEADING_RE = re.compile(
     r"\b(article\s+sources|sources|references|bibliography|further\s+reading|"
     r"related\s+(?:articles?|posts?|topics?|links?|reading|content)|see\s+also|"
-    r"about\s+the\s+author|author\s+bio|share\s+this|table\s+of\s+contents|"
-    r"why\s+does\s+it\s+matter|cookie\s+(?:policy|settings)|newsletter|subscribe|"
+    r"about\s+the\s+author|author\s+bio|contributor|posted\s+by|table\s+of\s+contents|"
+    r"share\s+this|why\s+does\s+it\s+matter|cookie\s+(?:policy|settings)|newsletter|subscribe|"
     r"follow\s+us|disclaimer|copyright|legal\s+notice\s+footer|more\s+from|"
     r"what\s+next|fine\s+print|we'?re\s+sorry|real\s+learning\s+for|"
     r"case\s+snapshot|frequently\s+asked\s+questions|recommended\s+reading)\b",
     re.IGNORECASE,
 )
+_QUERY_FIN_STMT_RE = re.compile(
+    r"\b(balance\s+sheet|income\s+statement|cash\s+flow|operations|revenue|net\s+income|"
+    r"assets|inventory|liabilities|equity|consolidated|10[- ]?k|10[- ]?q|annual\s+report)\b",
+    re.IGNORECASE,
+)
+_FIN_STMT_SLICE_RE = re.compile(
+    r"\b(consolidated\s+(?:balance\s+sheet|statements?|income)|balance\s+sheets?|"
+    r"statements?\s+of\s+(?:operations|income|cash\s+flows?)|income\s+statements?)\b",
+    re.IGNORECASE,
+)
+_ACCOUNTING_POLICY_SLICE_RE = re.compile(
+    r"\b(note\s+1\b|accounting\s+policies|basis\s+of\s+presentation|recently\s+issued\s+accounting)\b",
+    re.IGNORECASE,
+)
+_QUERY_REVIEW_RE = re.compile(r"\b(reviews?|ratings?|testimonials?|customers?\s+say|feedback|complaints?)\b", re.IGNORECASE)
+_YEAR_4_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
 
 # Structured evidence detectors (query-conditioned boost only — never blind number boosting).
 _CURRENCY_RE = re.compile(r"(?:[$€£¥]\s?\d[\d,]*(?:\.\d+)?|\b\d[\d,]*(?:\.\d+)?\s*(?:usd|eur|gbp|dollars?)\b)", re.IGNORECASE)
@@ -1985,6 +2001,10 @@ class StructuredContentExtractor:
         wants_legal = bool(_QUERY_LEGAL_RE.search(q_lower))
         wants_dissent = any(w in q_lower for w in ("dissent", "dissenting", "concur", "concurring"))
         wants_facts = any(w in q_lower for w in ("facts", "background", "procedural history"))
+        wants_reviews = bool(_QUERY_REVIEW_RE.search(q_lower))
+        wants_fin_stmt = bool(_QUERY_FIN_STMT_RE.search(q_lower))
+        wants_acct_policy = "accounting polic" in q_lower or "note 1" in q_lower
+        query_years = set(_YEAR_4_RE.findall(query or ""))
         query_cases = {c.lower() for c in _LEGAL_CASE_NAME_RE.findall(query or "")}
 
         # Gate legal ranking strictly on genuine legal-opinion markers so non-legal pages
@@ -2082,10 +2102,38 @@ class StructuredContentExtractor:
             is_boilerplate = not wants_boilerplate and bool(_BOILERPLATE_HEADING_RE.search(s.title))
             boilerplate_pen = 3.5 if is_boilerplate else 0.0
 
+            # Year-exact scoring: prefer table/section chunks matching queried 4-digit year(s)
+            # and demote table chunks explicitly labeled for a different year (e.g. 2008 vs 1992).
+            year_adj = 0.0
+            if query_years:
+                slice_years = set(_YEAR_4_RE.findall(f"{s.title} {s.content[:600]}"))
+                if slice_years & query_years:
+                    year_adj += 2.0 if s.kind == "table" else 1.2
+                elif slice_years and s.kind == "table":
+                    year_adj -= 2.2
+
+            # Financial-statement precision: prefer consolidated statement tables over Note 1 policies.
+            fin_adj = 0.0
+            if wants_fin_stmt and not wants_acct_policy:
+                if _FIN_STMT_SLICE_RE.search(f"{s.title} {s.content[:240]}"):
+                    fin_adj += 1.8
+                elif _ACCOUNTING_POLICY_SLICE_RE.search(s.title):
+                    fin_adj -= 1.4
+
             # Gently demote tiny heading-only/stub fragments.
             length_pen = 1.0 if len(s.content.strip()) < 25 else 0.0
 
-            total = norm_bm25 + phrase_bonus + evidence_bonus + kind_bonus + provenance_adj - boilerplate_pen - length_pen
+            total = (
+                norm_bm25
+                + phrase_bonus
+                + evidence_bonus
+                + kind_bonus
+                + provenance_adj
+                + year_adj
+                + fin_adj
+                - boilerplate_pen
+                - length_pen
+            )
             scored.append(((-round(total, 6), idx), s, has_relevance, is_boilerplate, legal_tag))
 
         scored.sort(key=lambda pair: pair[0])
@@ -2094,21 +2142,42 @@ class StructuredContentExtractor:
 
         if compact:
             target_k = max(1, max_outline or _DEFAULT_COMPACT_OUTLINE_K)
-            ceiling_k = min(200, max(target_k, 40))
+            ceiling_k = min(200, max(target_k, 20))
+            max_reviews_in_outline = 5 if wants_reviews else 2
+            review_count = 0
+            seen_norm_bodies: set[str] = set()
             selected: list[ExtractedSlice] = []
             selected_ids: set[str] = set()
 
-            # 1. Include non-boilerplate relevant slices up to target_k (expand up to ceiling_k if strongly relevant).
+            # 1. Include unique, non-boilerplate relevant slices up to target_k (expand up to ceiling_k if strongly relevant).
             for key, s, has_rel, is_bp, _ in scored:
                 if is_bp:
                     continue
+                if s.provenance == "review":
+                    if review_count >= max_reviews_in_outline:
+                        continue
+                # Hash full normalized body so exact/near-duplicate slices collapse while
+                # distinct parts of a long multi-part section or table are NEVER dropped.
+                norm_body = _WS_RE.sub(" ", s.content.lower()).strip()
+                body_sig = hashlib.sha1(norm_body.encode("utf-8")).hexdigest()[:16] if norm_body else ""
+                if body_sig and body_sig in seen_norm_bodies:
+                    continue
+
                 if len(selected) < target_k:
-                    if has_rel or len(selected) < min(target_k, 6):
+                    if has_rel or len(selected) < min(target_k, 4):
                         selected.append(s)
                         selected_ids.add(s.slice_id)
-                elif len(selected) < ceiling_k and has_rel and (-key[0]) >= 3.0:
+                        if body_sig:
+                            seen_norm_bodies.add(body_sig)
+                        if s.provenance == "review":
+                            review_count += 1
+                elif len(selected) < ceiling_k and has_rel and (-key[0]) >= 3.5:
                     selected.append(s)
                     selected_ids.add(s.slice_id)
+                    if body_sig:
+                        seen_norm_bodies.add(body_sig)
+                    if s.provenance == "review":
+                        review_count += 1
 
             # 2. Preserve kind diversity: ensure top relevant table & chart slices survive top-K.
             for kind_name in ("table", "chart"):

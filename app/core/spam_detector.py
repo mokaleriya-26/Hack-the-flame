@@ -46,6 +46,8 @@ _COPIED_OR_SCRAPED_RE = re.compile(
     r"get\s+a\s+free\s+expert\s+answer)\b",
     re.IGNORECASE,
 )
+_OFFICIAL_NOTICE_PATH_RE = re.compile(r"/(?:notices?|recalls?|advisories|bulletins?|alerts?)/", re.IGNORECASE)
+_NOTICE_ID_OR_DATE_RE = re.compile(r"(?:\b(?:lot|batch|model|serial)\s+[A-Z0-9\-]+|\b20\d{2}-\d{2}-\d{2}\b)", re.IGNORECASE)
 _EXCESSIVE_PUNCT_RE = re.compile(r"[!?]{3,}")
 _SUSPICIOUS_QUERY_RE = re.compile(r"(aff(?:iliate)?_id=|click_id=|subid=|coupon=|redirect=)", re.IGNORECASE)
 
@@ -88,8 +90,9 @@ class SpamDetector:
                 score += min(0.40, ratio * 1.4)
                 signals.append("keyword_stuffing")
 
-        # 2. Repetitive 3-grams (generated/template filler)
-        if len(tokens) >= 18:
+        # 2. Repetitive 3-grams (generated/template filler; exempt structured official notices)
+        is_structured_notice = bool(_OFFICIAL_NOTICE_PATH_RE.search(url or "")) and bool(_NOTICE_ID_OR_DATE_RE.search(combined))
+        if len(tokens) >= 18 and not is_structured_notice:
             trigrams = [tuple(tokens[i : i + 3]) for i in range(len(tokens) - 2)]
             repeated = sum(1 for c in Counter(trigrams).values() if c >= 3)
             if repeated >= 1:
