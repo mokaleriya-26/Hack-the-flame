@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     max_redirects: int = Field(default=5, ge=0, le=10)
     search_concurrency: int = Field(default=4, ge=1, le=16)
     allow_private_network_urls: bool = False
+    playwright_enabled: bool = False
+    playwright_timeout_seconds: float = Field(default=15.0, gt=0.0, le=60.0)
     user_agent: str = "FlameAgentSearch/0.1 (+https://github.com/mokaleriya-26/Hack-the-flame)"
 
     # Cache & response bounds

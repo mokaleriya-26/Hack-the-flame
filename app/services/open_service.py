@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from app.api.schemas import OpenRequest, OpenResponse
+import logging
+
+from app.api.schemas import ExtractedContent, OpenRequest, OpenResponse, WarningItem
 from app.core.content_extractor import ContentExtractor
 from app.core.evidence_verifier import EvidenceVerifier
 from app.core.freshness_checker import FreshnessChecker
@@ -13,11 +15,25 @@ from app.services.exceptions import (
     ServiceError,
     SliceNotFoundError,
 )
-from app.utils.limits import fits_byte_limit
+from app.utils.limits import ENDPOINT_BYTE_LIMITS, fits_byte_limit
+from app.utils.page_cache import SQLitePageCache
+
+logger = logging.getLogger("flame.services.open")
+
+
+def _dedupe_warnings(warnings: list[WarningItem]) -> list[WarningItem]:
+    seen: set[tuple[str, str]] = set()
+    unique: list[WarningItem] = []
+    for w in warnings:
+        key = (w.code, w.detail[:300])
+        if key not in seen:
+            seen.add(key)
+            unique.append(WarningItem(code=w.code, detail=w.detail[:300]))
+    return unique
 
 
 class OpenService:
-    """Orchestrates slice retrieval, verification, freshness, and security checks."""
+    """Orchestrates slice retrieval (cache-first), security, freshness, and evidence checks."""
 
     def __init__(
         self,
@@ -26,28 +42,39 @@ class OpenService:
         evidence_verifier: EvidenceVerifier | None = None,
         freshness_checker: FreshnessChecker | None = None,
         security_filter: SecurityFilter | None = None,
+        page_cache: SQLitePageCache | None = None,
     ) -> None:
         self.fetcher = fetcher
         self.extractor = extractor
         self.evidence_verifier = evidence_verifier
         self.freshness_checker = freshness_checker
         self.security_filter = security_filter
+        self.page_cache = page_cache
 
     async def open_slice(self, request: OpenRequest) -> OpenResponse:
-        """Return only the requested slice from a webpage URL.
+        """Return only the requested slice from a webpage URL."""
+        extracted: ExtractedContent | None = None
 
-        Phase 2 raises `NotImplementedServiceError` (HTTP 501 `unsupported`)
-        until fetching and slice extraction are implemented in later phases.
-        """
-        if self.fetcher is None or self.extractor is None:
-            raise NotImplementedServiceError(
-                "/open is not implemented yet (Phase 2 API foundation)."
-            )
+        # Check slice cache first on unauthenticated requests so /inspect -> /open is exact & fast.
+        if self.page_cache is not None and self.page_cache.enabled and request.account is None:
+            cached = self.page_cache.get_slice(request.url, request.slice_id)
+            if cached is not None:
+                logger.info("Slice cache hit | url=%s | slice_id=%s", request.url, request.slice_id)
+                extracted = ExtractedContent(
+                    slice_id=str(cached["slice_id"]),
+                    kind=cached["kind"],
+                    content=str(cached["content"]),
+                    date=cached.get("date"),
+                    warnings=[WarningItem.model_validate(w) for w in cached.get("warnings", [])],
+                )
 
-        page = await self.fetcher.fetch(url=request.url, account=request.account)
-        extracted = self.extractor.extract_slice(page=page, slice_id=request.slice_id)
         if extracted is None:
-            raise SliceNotFoundError(request.slice_id)
+            if self.fetcher is None or self.extractor is None:
+                raise NotImplementedServiceError("/open is not configured.")
+            page = await self.fetcher.fetch(url=request.url, account=request.account)
+            extracted = self.extractor.extract_slice(page=page, slice_id=request.slice_id)
+            if extracted is None:
+                raise SliceNotFoundError(request.slice_id)
 
         content = extracted.content
         date_value = extracted.date
@@ -67,17 +94,37 @@ class OpenService:
             assessment = self.evidence_verifier.verify(url=request.url, content=content)
             warnings.extend(assessment.warnings)
 
-        response = OpenResponse(
+        deduped_warnings = _dedupe_warnings(warnings)
+
+        # Enforce official 256 KiB cap cleanly by truncating huge single slices with a `partial` warning.
+        candidate = OpenResponse(
             slice_id=request.slice_id,
             kind=extracted.kind,
             content=content,
             date=date_value,
-            warnings=warnings,
+            warnings=deduped_warnings,
         )
-        if not fits_byte_limit("/open", response.model_dump()):
-            raise ServiceError(
-                code="internal",
-                message="/open response exceeded the 256 KiB contract limit.",
-                status_code=500,
+        if not fits_byte_limit("/open", candidate.model_dump()):
+            trunc_warning = WarningItem(
+                code="partial",
+                detail="Slice content was truncated to fit the 256 KiB contract limit.",
             )
-        return response
+            deduped_warnings = _dedupe_warnings(deduped_warnings + [trunc_warning])
+            max_bytes = ENDPOINT_BYTE_LIMITS["/open"] - 16_384
+            encoded = content.encode("utf-8", errors="replace")
+            truncated = encoded[:max_bytes].decode("utf-8", errors="ignore")
+            candidate = OpenResponse(
+                slice_id=request.slice_id,
+                kind=extracted.kind,
+                content=truncated,
+                date=date_value,
+                warnings=deduped_warnings,
+            )
+            if not fits_byte_limit("/open", candidate.model_dump()):
+                raise ServiceError(
+                    code="internal",
+                    message="/open response exceeded the 256 KiB contract limit.",
+                    status_code=500,
+                )
+
+        return candidate

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import ssl
 from dataclasses import dataclass
 from typing import Mapping
 from urllib.parse import urljoin, urlparse
 
+import certifi
 import httpx
 
 from app.utils.url_utils import is_valid_http_url, url_origin
@@ -170,9 +172,12 @@ class SafeHttpClient:
         self._transport = transport
 
     def _build_client(self, timeout: float) -> httpx.AsyncClient:
+        # Explicitly use certifi's CA bundle so TLS works reliably on macOS & Windows.
+        ssl_context = ssl.create_default_context(cafile=certifi.where())
         return httpx.AsyncClient(
             timeout=httpx.Timeout(timeout),
             follow_redirects=False,
+            verify=ssl_context,
             transport=self._transport,
             headers={"User-Agent": self.user_agent},
         )

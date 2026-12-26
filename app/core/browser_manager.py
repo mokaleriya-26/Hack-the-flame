@@ -1,11 +1,17 @@
-"""Headless browser fallback interface for JavaScript-rendered and auth pages."""
+"""Headless browser fallback interface and optional Playwright implementation."""
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Protocol
+from urllib.parse import urlparse
 
 from app.api.schemas import AccountCredentials
+from app.utils.safe_http import validate_public_url
+from app.utils.url_utils import url_origin
+
+logger = logging.getLogger("flame.browser")
 
 
 @dataclass(slots=True)
@@ -35,3 +41,101 @@ class BrowserManager(Protocol):
     async def close(self) -> None:
         """Release browser processes cleanly on Windows and macOS."""
         ...
+
+
+def is_playwright_available() -> bool:
+    """Return True when the optional `playwright` package is importable."""
+    try:
+        import playwright.async_api  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+class PlaywrightBrowserManager:
+    """Optional cross-platform Playwright renderer (lazy-imported only when enabled)."""
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = 15.0,
+        max_html_bytes: int = 2_097_152,
+        allow_private: bool = False,
+        user_agent: str = "FlameAgentSearch/0.1",
+    ) -> None:
+        self.timeout_seconds = timeout_seconds
+        self.max_html_bytes = max_html_bytes
+        self.allow_private = allow_private
+        self.user_agent = user_agent
+
+    async def render(
+        self,
+        url: str,
+        account: AccountCredentials | None = None,
+        timeout_seconds: float | None = None,
+    ) -> BrowserRenderResult:
+        safe_url = validate_public_url(url, resolve_dns=not self.allow_private, allow_private=self.allow_private)
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError as exc:
+            raise RuntimeError(
+                "Playwright is not installed. Install with: pip install playwright && playwright install chromium"
+            ) from exc
+
+        timeout_ms = int((timeout_seconds or self.timeout_seconds) * 1000)
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                context = await browser.new_context(user_agent=self.user_agent)
+                if account and account.cookie and account.login_url:
+                    if url_origin(safe_url) == url_origin(account.login_url):
+                        host = urlparse(safe_url).hostname or ""
+                        cookies = []
+                        for part in account.cookie.split(";"):
+                            if "=" not in part:
+                                continue
+                            name, val = part.split("=", 1)
+                            if name.strip():
+                                cookies.append(
+                                    {
+                                        "name": name.strip(),
+                                        "value": val.strip(),
+                                        "domain": host,
+                                        "path": "/",
+                                    }
+                                )
+                        if cookies:
+                            await context.add_cookies(cookies)
+
+                page = await context.new_page()
+                response = await page.goto(safe_url, wait_until="networkidle", timeout=timeout_ms)
+                final_url = page.url
+                validate_public_url(
+                    final_url,
+                    resolve_dns=not self.allow_private,
+                    allow_private=self.allow_private,
+                )
+                html = await page.content()
+                truncated = False
+                encoded = html.encode("utf-8", errors="replace")
+                if len(encoded) > self.max_html_bytes:
+                    html = encoded[: self.max_html_bytes].decode("utf-8", errors="ignore")
+                    truncated = True
+
+                status_code = response.status if response else None
+                lower = html.lower()
+                login_detected = "type=\"password\"" in lower or "type='password'" in lower
+                return BrowserRenderResult(
+                    url=safe_url,
+                    final_url=final_url,
+                    html=html,
+                    status_code=status_code,
+                    login_detected=login_detected,
+                    truncated=truncated,
+                )
+            finally:
+                await browser.close()
+
+    async def close(self) -> None:
+        return None

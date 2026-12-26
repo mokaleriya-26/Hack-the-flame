@@ -9,17 +9,14 @@ A single cross-platform Python backend (**Windows 10/11** and **macOS Apple Sili
 
 ---
 
-## Current Implementation Status (Phase 3 — Real `/find` Search Engine)
+## Current Implementation Status (Phase 4 — Full API Pipeline)
 
 | Component | Status |
 | --- | --- |
-| `GET /health`, `GET /docs`, `GET /openapi.json` | **Real** |
-| `POST /find` query processor & role-aware expansion (`SmartQueryProcessor`) | **Real** |
-| `source.search_url` adapter (JSON & HTML) + optional fallback providers | **Real** (needs `source.search_url` or provider env var) |
-| URL normalization, tracking removal, deduplication, SSRF-safe HTTP client | **Real** |
-| Pure-Python Okapi BM25 + role + trust + freshness + quality − spam ranking | **Real** |
-| SQLite TTL search cache (role/freshness/source isolated, auth bypassed) | **Real** |
-| `POST /inspect` & `POST /open` | **Placeholder** (HTTP `501` `unsupported` until Phase 4) |
+| `GET /`, `GET /health`, `GET /docs`, `GET /openapi.json` | **Real** |
+| `POST /find` (query processor, `source.search_url`, BM25/role/trust/freshness/spam, SQLite cache) | **Real** (needs `source.search_url` or provider key in `.env`) |
+| `POST /inspect` (SSRF-safe fetch, login/JS/pagination/injection detection, headings/tables/charts/optional PDF) | **Real** (verified live on `https://example.com`) |
+| `POST /open` (exact slice retrieval, cache-first consistency, 256 KiB cap, evidence/freshness/security checks) | **Real** (verified live on `https://example.com`) |
 
 ---
 

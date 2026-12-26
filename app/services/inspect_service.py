@@ -2,53 +2,94 @@
 
 from __future__ import annotations
 
-from app.api.schemas import InspectRequest, InspectResponse
-from app.core.content_extractor import ContentExtractor
+from app.api.schemas import InspectRequest, InspectResponse, SliceSummary, WarningItem
+from app.core.content_extractor import ContentExtractor, StructuredContentExtractor
 from app.core.security_filter import SecurityFilter
 from app.core.webpage_fetcher import WebpageFetcher
 from app.services.exceptions import NotImplementedServiceError, ServiceError
 from app.utils.limits import fits_byte_limit
+from app.utils.page_cache import SQLitePageCache
+
+
+def _dedupe_warnings(warnings: list[WarningItem]) -> list[WarningItem]:
+    seen: set[tuple[str, str]] = set()
+    unique: list[WarningItem] = []
+    for w in warnings:
+        key = (w.code, w.detail[:300])
+        if key not in seen:
+            seen.add(key)
+            unique.append(WarningItem(code=w.code, detail=w.detail[:300]))
+    return unique
 
 
 class InspectService:
-    """Orchestrates fetching, security scanning, and outline slicing."""
+    """Orchestrates safe fetching, security scanning, slicing, and slice caching."""
 
     def __init__(
         self,
         fetcher: WebpageFetcher | None = None,
         extractor: ContentExtractor | None = None,
         security_filter: SecurityFilter | None = None,
+        page_cache: SQLitePageCache | None = None,
         max_slices: int = 200,
     ) -> None:
         self.fetcher = fetcher
         self.extractor = extractor
         self.security_filter = security_filter
+        self.page_cache = page_cache
         self.max_slices = max_slices
 
     async def inspect(self, request: InspectRequest) -> InspectResponse:
-        """Inspect a webpage URL and return an addressable outline.
-
-        Phase 2 raises `NotImplementedServiceError` (HTTP 501 `unsupported`)
-        until webpage fetching and slicing are implemented in later phases.
-        """
+        """Inspect a webpage URL and return compact, query-ranked slices."""
         if self.fetcher is None or self.extractor is None:
             raise NotImplementedServiceError(
-                "/inspect is not implemented yet (Phase 2 API foundation)."
+                "/inspect is not configured."
             )
 
         page = await self.fetcher.fetch(url=request.url, account=request.account)
-        outline = self.extractor.build_outline(page=page, query=request.query)
+
+        # Populate exact slice cache on unauthenticated inspections so `/open` is instant & consistent.
+        if isinstance(self.extractor, StructuredContentExtractor):
+            all_slices, page_warnings, meta = self.extractor.extract_all(page)
+            if self.page_cache is not None and self.page_cache.enabled and request.account is None and not page.login_detected:
+                serialized_warnings = [w.model_dump() for w in page_warnings]
+                self.page_cache.set_slices(
+                    request.url,
+                    [
+                        {
+                            "slice_id": s.slice_id,
+                            "kind": s.kind,
+                            "title": s.title,
+                            "content": s.content,
+                            "tokens": s.tokens,
+                            "date": s.date or meta.published_date,
+                            "warnings": serialized_warnings + [w.model_dump() for w in s.warnings],
+                        }
+                        for s in all_slices
+                    ],
+                )
+            outline = self.extractor.build_outline(page=page, query=request.query)
+        else:
+            outline = self.extractor.build_outline(page=page, query=request.query)
+
+        slices: list[SliceSummary] = list(outline.slices[: self.max_slices])
         warnings = list(outline.warnings)
 
-        if self.security_filter is not None:
-            titles_text = "\n".join(item.title for item in outline.slices[: self.max_slices])
+        if self.security_filter is not None and slices:
+            titles_text = "\n".join(item.title for item in slices)
             scan = self.security_filter.scan(titles_text, source_url=request.url)
             warnings.extend(scan.warnings)
 
-        response = InspectResponse(
-            outline=outline.slices[: self.max_slices],
-            warnings=warnings,
-        )
+        deduped_warnings = _dedupe_warnings(warnings)
+
+        # Guarantee strict 64 KiB contract cap by dropping lowest-ranked trailing slices.
+        while slices and not fits_byte_limit(
+            "/inspect",
+            {"outline": [s.model_dump() for s in slices], "warnings": [w.model_dump() for w in deduped_warnings]},
+        ):
+            slices.pop()
+
+        response = InspectResponse(outline=slices, warnings=deduped_warnings)
         if not fits_byte_limit("/inspect", response.model_dump()):
             raise ServiceError(
                 code="internal",

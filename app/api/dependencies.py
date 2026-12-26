@@ -5,6 +5,9 @@ from __future__ import annotations
 from fastapi import Request
 
 from app.config import Settings
+from app.core.browser_manager import PlaywrightBrowserManager, is_playwright_available
+from app.core.content_extractor import StructuredContentExtractor
+from app.core.evidence_verifier import DefaultEvidenceVerifier
 from app.core.freshness_checker import DefaultFreshnessChecker
 from app.core.query_processor import SmartQueryProcessor
 from app.core.ranking_engine import BM25RankingEngine, RankingWeights
@@ -15,12 +18,15 @@ from app.core.search_engine import (
     SearchProvider,
     TavilySearchProvider,
 )
+from app.core.security_filter import PromptInjectionFilter
 from app.core.spam_detector import SpamDetector
 from app.core.trust_scorer import TrustScorer
+from app.core.webpage_fetcher import SafeWebpageFetcher
 from app.services.find_service import FindService
 from app.services.inspect_service import InspectService
 from app.services.open_service import OpenService
 from app.utils.cache import SQLiteSearchCache
+from app.utils.page_cache import SQLitePageCache
 from app.utils.safe_http import SafeHttpClient
 
 
@@ -57,19 +63,42 @@ def has_fallback_search_provider(settings: Settings) -> bool:
     )
 
 
+def _build_safe_http(settings: Settings, timeout_seconds: float) -> SafeHttpClient:
+    return SafeHttpClient(
+        timeout_seconds=timeout_seconds,
+        max_bytes=settings.max_fetch_bytes,
+        max_redirects=settings.max_redirects,
+        user_agent=settings.user_agent,
+        allow_private=settings.allow_private_network_urls,
+    )
+
+
+def _build_page_cache(settings: Settings) -> SQLitePageCache:
+    return SQLitePageCache(
+        settings.resolved_cache_db_path,
+        enabled=settings.cache_enabled,
+        ttl_seconds=settings.cache_ttl_seconds,
+    )
+
+
+def _build_browser_manager(settings: Settings) -> PlaywrightBrowserManager | None:
+    if not settings.playwright_enabled or not is_playwright_available():
+        return None
+    return PlaywrightBrowserManager(
+        timeout_seconds=settings.playwright_timeout_seconds,
+        max_html_bytes=settings.max_fetch_bytes,
+        allow_private=settings.allow_private_network_urls,
+        user_agent=settings.user_agent,
+    )
+
+
 def get_app_settings(request: Request) -> Settings:
     return request.app.state.settings
 
 
 def get_find_service(request: Request) -> FindService:
     settings: Settings = request.app.state.settings
-    http_client = SafeHttpClient(
-        timeout_seconds=settings.search_timeout_seconds,
-        max_bytes=settings.max_fetch_bytes,
-        max_redirects=settings.max_redirects,
-        user_agent=settings.user_agent,
-        allow_private=settings.allow_private_network_urls,
-    )
+    http_client = _build_safe_http(settings, settings.search_timeout_seconds)
     fallback_providers = build_fallback_providers(settings, http_client)
     search_engine = CompositeSearchEngine(
         http_client=http_client,
@@ -109,8 +138,34 @@ def get_find_service(request: Request) -> FindService:
 
 def get_inspect_service(request: Request) -> InspectService:
     settings: Settings = request.app.state.settings
-    return InspectService(max_slices=settings.max_outline_slices)
+    page_cache = _build_page_cache(settings)
+    fetcher = SafeWebpageFetcher(
+        http_client=_build_safe_http(settings, settings.request_timeout_seconds),
+        cache=page_cache,
+        browser_manager=_build_browser_manager(settings),
+    )
+    return InspectService(
+        fetcher=fetcher,
+        extractor=StructuredContentExtractor(),
+        security_filter=PromptInjectionFilter(),
+        page_cache=page_cache,
+        max_slices=settings.max_outline_slices,
+    )
 
 
-def get_open_service() -> OpenService:
-    return OpenService()
+def get_open_service(request: Request) -> OpenService:
+    settings: Settings = request.app.state.settings
+    page_cache = _build_page_cache(settings)
+    fetcher = SafeWebpageFetcher(
+        http_client=_build_safe_http(settings, settings.request_timeout_seconds),
+        cache=page_cache,
+        browser_manager=_build_browser_manager(settings),
+    )
+    return OpenService(
+        fetcher=fetcher,
+        extractor=StructuredContentExtractor(),
+        evidence_verifier=DefaultEvidenceVerifier(),
+        freshness_checker=DefaultFreshnessChecker(),
+        security_filter=PromptInjectionFilter(),
+        page_cache=page_cache,
+    )

@@ -164,8 +164,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if has_fallback_search_provider(cfg)
                     else "ready_requires_source_or_provider"
                 ),
-                "/inspect": "phase_2_placeholder",
-                "/open": "phase_2_placeholder",
+                "/inspect": "ready",
+                "/open": "ready",
             },
         )
 

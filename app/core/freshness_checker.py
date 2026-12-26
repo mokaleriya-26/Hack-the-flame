@@ -10,7 +10,7 @@ from typing import Protocol
 
 from app.api.schemas import WarningItem
 
-_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})(?=$|[^\d])")
 _MONTH_MAP = {
     "jan": 1, "january": 1,
     "feb": 2, "february": 2,

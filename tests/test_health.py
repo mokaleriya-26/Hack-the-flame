@@ -34,8 +34,8 @@ def test_health_returns_ok(client: TestClient) -> None:
         "ready_fallback_configured",
         "ready_requires_source_or_provider",
     }
-    assert body["endpoints"]["/inspect"] == "phase_2_placeholder"
-    assert body["endpoints"]["/open"] == "phase_2_placeholder"
+    assert body["endpoints"]["/inspect"] == "ready"
+    assert body["endpoints"]["/open"] == "ready"
     assert body["python_version"]
     assert body["platform"]
     assert body["timestamp"]

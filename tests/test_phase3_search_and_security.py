@@ -351,6 +351,6 @@ def test_end_to_end_find_api_with_mocked_transport_and_cache(tmp_path: Path) -> 
         assert r3.status_code == 200
         assert call_count > count_before_auth
 
-        # /inspect and /open remain unaffected Phase 2 placeholders
-        assert client.post("/inspect", json={"contract": "agent-search/1", "url": "https://example.org", "query": "q"}).status_code == 501
-        assert client.post("/open", json={"contract": "agent-search/1", "url": "https://example.org", "slice_id": "s1"}).status_code == 501
+        # /inspect and /open reject unsafe private URLs with official blocked error envelope.
+        assert client.post("/inspect", json={"contract": "agent-search/1", "url": "http://127.0.0.1/secret", "query": "q"}).status_code == 403
+        assert client.post("/open", json={"contract": "agent-search/1", "url": "http://127.0.0.1/secret", "slice_id": "s1"}).status_code == 403
