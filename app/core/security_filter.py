@@ -54,10 +54,22 @@ _HIDDEN_STYLE_RE = re.compile(
     r"left\s*:\s*-\d{3,}px|top\s*:\s*-\d{3,}px)",
     re.IGNORECASE,
 )
-_WHITE_ON_WHITE_RE = re.compile(
-    r"color\s*:\s*(?:#fff(?:fff)?|white|rgba?\(\s*255\s*,\s*255\s*,\s*255)",
-    re.IGNORECASE,
-)
+_WHITE_COLOR_TOKEN = r"(?:#fff(?:fff)?|white|rgba?\(\s*255\s*,\s*255\s*,\s*255(?:\s*,\s*1(?:\.0+)?)?\s*\))"
+_COLOR_DECL_RE = re.compile(r"(?:^|;)\s*color\s*:\s*([^;]+)", re.IGNORECASE)
+_BG_DECL_RE = re.compile(r"(?:^|;)\s*background(?:-color)?\s*:\s*([^;]+)", re.IGNORECASE)
+_WHITE_VALUE_RE = re.compile(rf"^\s*{_WHITE_COLOR_TOKEN}\s*(?:!important)?\s*$", re.IGNORECASE)
+
+
+def _norm_css_color(value: str) -> str:
+    cleaned = re.sub(r"!important", "", value, flags=re.IGNORECASE).strip().lower()
+    cleaned = re.sub(r"\s+", "", cleaned)
+    if cleaned in {"#fff", "#ffffff", "white", "rgb(255,255,255)", "rgba(255,255,255,1)"}:
+        return "#ffffff"
+    if cleaned in {"#000", "#000000", "black", "rgb(0,0,0)", "rgba(0,0,0,1)"}:
+        return "#000000"
+    if len(cleaned) == 4 and cleaned.startswith("#"):
+        return f"#{cleaned[1]*2}{cleaned[2]*2}{cleaned[3]*2}"
+    return cleaned
 
 
 def is_hidden_html_style(style: str) -> bool:
@@ -66,9 +78,18 @@ def is_hidden_html_style(style: str) -> bool:
         return False
     if _HIDDEN_STYLE_RE.search(style):
         return True
-    if _WHITE_ON_WHITE_RE.search(style) and "background" not in style.lower():
-        return True
-    return False
+    fg_match = _COLOR_DECL_RE.search(style)
+    if not fg_match:
+        return False
+    fg_raw = fg_match.group(1)
+    fg_norm = _norm_css_color(fg_raw)
+    bg_match = _BG_DECL_RE.search(style)
+    if not bg_match:
+        # White foreground with no declared background blends into default white pages.
+        return bool(_WHITE_VALUE_RE.match(fg_raw))
+    bg_norm = _norm_css_color(bg_match.group(1))
+    # Same foreground and background color (e.g. white-on-white, black-on-black).
+    return fg_norm == bg_norm
 
 
 def detect_injection_labels(text: str) -> list[str]:

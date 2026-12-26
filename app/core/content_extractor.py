@@ -673,51 +673,216 @@ class StructuredContentExtractor:
     def _extract_pdf(self, page: FetchedPage) -> tuple[list[ExtractedSlice], list[WarningItem], str | None, str | None]:
         warnings: list[WarningItem] = []
         try:
-            import fitz  # PyMuPDF (optional)
+            import pymupdf as fitz  # PyMuPDF (optional, preferred API)
         except ImportError:
-            warnings.append(
-                WarningItem(
-                    code="partial",
-                    detail="PDF extraction requires optional PyMuPDF (`pip install pymupdf`).",
+            try:
+                import fitz  # Legacy alias fallback
+            except ImportError:
+                warnings.append(
+                    WarningItem(
+                        code="partial",
+                        detail="PDF extraction requires optional PyMuPDF (`pip install pymupdf`).",
+                    )
                 )
-            )
-            return [], warnings, extract_iso_date(page.last_modified), None
+                return [], warnings, extract_iso_date(page.last_modified), None
 
         slices: list[ExtractedSlice] = []
         used_ids: set[str] = set()
         canonical_url = normalize_url(page.final_url)
         title: str | None = None
         doc_date: str | None = extract_iso_date(page.last_modified)
+        max_pages = 100
 
         try:
             doc = fitz.open(stream=page.body, filetype="pdf")
             try:
-                pdf_meta = doc.metadata or {}
-                title = (pdf_meta.get("title") or "").strip() or None
-                doc_date = extract_iso_date(pdf_meta.get("creationDate")) or extract_iso_date(pdf_meta.get("modDate")) or doc_date
-
-                for page_idx in range(min(len(doc), 100)):
-                    pdf_page = doc[page_idx]
-                    page_text = _WS_RE.sub(" ", pdf_page.get_text("text") or "").strip()
-                    if not page_text:
-                        continue
-                    slice_id = _make_deterministic_slice_id(
-                        f"page-{page_idx + 1}", used_ids, canonical_url=canonical_url, content_sig=page_text
-                    )
-                    slices.append(
-                        ExtractedSlice(
-                            slice_id=slice_id,
-                            kind="section",
-                            title=f"Page {page_idx + 1}" + (f" — {title[:80]}" if title else ""),
-                            content=page_text,
-                            tokens=estimate_tokens(page_text),
-                            date=doc_date,
+                if getattr(doc, "is_encrypted", False):
+                    warnings.append(
+                        WarningItem(
+                            code="login_required",
+                            detail="PDF is encrypted/password-protected; text could not be extracted.",
                         )
                     )
-                if len(doc) > 100:
+                    return [], warnings, doc_date, None
+
+                pdf_meta = doc.metadata or {}
+                title = (pdf_meta.get("title") or "").strip() or None
+                doc_date = (
+                    extract_iso_date(pdf_meta.get("creationDate"))
+                    or extract_iso_date(pdf_meta.get("modDate"))
+                    or doc_date
+                )
+
+                total_pages = len(doc)
+                page_count = min(total_pages, max_pages)
+                raw_page_lines: list[list[str]] = []
+                page_tables: list[list[tuple[str, list[list[str]]]]] = []
+                image_only_pages = 0
+
+                for page_idx in range(page_count):
+                    pdf_page = doc[page_idx]
+
+                    # Extract text blocks first so tables can bind to their nearest heading above.
+                    raw_text_blocks: list[tuple] = []
+                    lines: list[str] = []
+                    try:
+                        blocks = pdf_page.get_text("blocks") or []
+                        raw_text_blocks = [b for b in blocks if len(b) >= 7 and b[6] == 0 and str(b[4]).strip()]
+                        page_width = float(pdf_page.rect.width) if getattr(pdf_page, "rect", None) else 612.0
+                        mid = page_width / 2.0
+                        has_left = any(b[2] <= mid + 18 for b in raw_text_blocks)
+                        has_right = any(b[0] >= mid - 18 for b in raw_text_blocks)
+                        is_multi_col = has_left and has_right and len(raw_text_blocks) >= 2
+
+                        def _block_sort_key(b: tuple) -> tuple[int, float, float]:
+                            if is_multi_col:
+                                # Full-width spanning headers first, then left column, then right column.
+                                width = float(b[2]) - float(b[0])
+                                if width > page_width * 0.65:
+                                    return (0, float(b[1]), float(b[0]))
+                                col = 1 if float(b[0]) < mid else 2
+                                return (col, float(b[1]), float(b[0]))
+                            return (0, float(b[1]), float(b[0]))
+
+                        for b in sorted(raw_text_blocks, key=_block_sort_key):
+                            for ln in str(b[4]).splitlines():
+                                cleaned = _WS_RE.sub(" ", ln).strip()
+                                if cleaned:
+                                    lines.append(cleaned)
+                    except Exception:
+                        fallback_txt = pdf_page.get_text("text") or ""
+                        lines = [_WS_RE.sub(" ", ln).strip() for ln in fallback_txt.splitlines() if ln.strip()]
+
+                    # Extract structured tables if supported by installed PyMuPDF version.
+                    found_tables: list[tuple[str, list[list[str]]]] = []
+                    if hasattr(pdf_page, "find_tables"):
+                        try:
+                            finder = pdf_page.find_tables()
+                            for tbl in getattr(finder, "tables", []) or []:
+                                rows_raw = tbl.extract() or []
+                                cleaned_rows = [
+                                    [
+                                        _WS_RE.sub(" ", str(cell or "")).strip().replace("|", "\\|")
+                                        for cell in row
+                                    ]
+                                    for row in rows_raw
+                                    if any((cell or "").strip() for cell in row)
+                                ]
+                                if len(cleaned_rows) >= 2 and any(len(r) >= 2 for r in cleaned_rows):
+                                    # Bind nearest short heading/caption positioned directly above the table.
+                                    caption = ""
+                                    bbox = getattr(tbl, "bbox", None)
+                                    if bbox and raw_text_blocks:
+                                        top_y = float(bbox[1])
+                                        above = [
+                                            b for b in raw_text_blocks
+                                            if float(b[3]) <= top_y + 4 and (top_y - float(b[3])) <= 65
+                                        ]
+                                        if above:
+                                            nearest = max(above, key=lambda b: float(b[3]))
+                                            cand_cap = _WS_RE.sub(" ", str(nearest[4])).strip()
+                                            if 3 <= len(cand_cap) <= 120:
+                                                caption = cand_cap
+                                    found_tables.append((caption, cleaned_rows))
+                        except Exception:
+                            found_tables = []
+                    page_tables.append(found_tables)
+
+                    if not lines:
+                        try:
+                            if pdf_page.get_images():
+                                image_only_pages += 1
+                        except Exception:
+                            pass
+                    raw_page_lines.append(lines)
+
+                # Detect repeated running headers/footers across pages (only when >= 3 pages).
+                repeated_lines: set[str] = set()
+                if page_count >= 3:
+                    line_page_counts: dict[str, int] = {}
+                    for lines in raw_page_lines:
+                        boundary = set(lines[:2] + lines[-2:])
+                        for ln in boundary:
+                            if len(ln) <= 120:
+                                line_page_counts[ln] = line_page_counts.get(ln, 0) + 1
+                    threshold = max(3, int(page_count * 0.6))
+                    repeated_lines = {ln for ln, cnt in line_page_counts.items() if cnt >= threshold}
+
+                page_num_re = re.compile(r"^(?:page\s+\d+(?:\s+of\s+\d+)?|\d+)$", re.IGNORECASE)
+
+                for page_idx in range(page_count):
+                    lines = [
+                        ln
+                        for ln in raw_page_lines[page_idx]
+                        if ln not in repeated_lines and not (len(raw_page_lines[page_idx]) > 2 and page_num_re.match(ln))
+                    ]
+                    page_text = "\n".join(lines).strip()
+                    if page_text:
+                        slice_id = _make_deterministic_slice_id(
+                            f"page-{page_idx + 1}", used_ids, canonical_url=canonical_url, content_sig=page_text
+                        )
+                        slices.append(
+                            ExtractedSlice(
+                                slice_id=slice_id,
+                                kind="section",
+                                title=f"Page {page_idx + 1}" + (f" — {title[:80]}" if title else ""),
+                                content=page_text,
+                                tokens=estimate_tokens(page_text),
+                                date=doc_date,
+                            )
+                        )
+
+                    for t_idx, (caption, rows) in enumerate(page_tables[page_idx], start=1):
+                        col_count = max(len(r) for r in rows)
+                        norm_rows = [r + [""] * (col_count - len(r)) for r in rows]
+                        header = norm_rows[0]
+                        md_lines = []
+                        if caption:
+                            md_lines.append(caption)
+                        md_lines.append("| " + " | ".join(header) + " |")
+                        md_lines.append("| " + " | ".join("---" for _ in header) + " |")
+                        for row in norm_rows[1:]:
+                            md_lines.append("| " + " | ".join(row) + " |")
+                        tbl_md = "\n".join(md_lines)
+                        tbl_label = f"Page {page_idx + 1} Table {t_idx}"
+                        if caption:
+                            tbl_label += f": {caption}"
+                        elif header and any(header):
+                            tbl_label += f": {' / '.join(h for h in header[:3] if h)}"
+                        tid = _make_deterministic_slice_id(
+                            f"page-{page_idx + 1}-table-{t_idx}",
+                            used_ids,
+                            canonical_url=canonical_url,
+                            content_sig=tbl_md,
+                        )
+                        slices.append(
+                            ExtractedSlice(
+                                slice_id=tid,
+                                kind="table",
+                                title=tbl_label[:200],
+                                content=tbl_md,
+                                tokens=estimate_tokens(tbl_md),
+                                date=doc_date,
+                                provenance="table",
+                            )
+                        )
+
+                if image_only_pages > 0:
                     warnings.append(
-                        WarningItem(code="partial", detail=f"PDF has {len(doc)} pages; indexed first 100.")
+                        WarningItem(
+                            code="partial",
+                            detail=(
+                                f"PDF contains {image_only_pages} image-only/scanned page(s); "
+                                "OCR is not implemented, so text on those pages could not be extracted."
+                            ),
+                        )
                     )
+                if total_pages > max_pages:
+                    warnings.append(
+                        WarningItem(code="partial", detail=f"PDF has {total_pages} pages; indexed first {max_pages}.")
+                    )
+                if not slices and image_only_pages == 0:
+                    warnings.append(WarningItem(code="other", detail="PDF contains no extractable text."))
             finally:
                 doc.close()
         except Exception as exc:
