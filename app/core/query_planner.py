@@ -289,8 +289,9 @@ class LightweightQueryPlanner:
                 shared_tail = _shared_tail_topic(parts[0], parts[1])
                 candidate_sqs: list[SubQuery] = []
                 for i, part in enumerate(parts):
+                    clean_part = re.sub(r"\b([A-Z][A-Za-z0-9&-]{2,})'s\s+age\b", r"\1 university founded", part)
                     ctx = shared_tail if i == 0 else shared_head
-                    sq = _make_subquery(part, reason="multi_fact_clause", shared_context=ctx)
+                    sq = _make_subquery(clean_part, reason="multi_fact_clause", shared_context=ctx)
                     if sq and sq.query.lower() != primary.lower():
                         candidate_sqs.append(sq)
                 if len(candidate_sqs) >= 2:

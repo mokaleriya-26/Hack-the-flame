@@ -1048,6 +1048,7 @@ class CompositeSearchEngine:
                                 )
                             for it in sq_items:
                                 it.metadata.setdefault("retrieval_step", step_label)
+                                it.metadata.setdefault("subquery", effective_q)
                                 if step_label == "bridge_hop2" and bridge_entity:
                                     it.metadata.setdefault("bridge_entity", bridge_entity)
                             # Interleave subquery recoveries with primary results so multi-hop

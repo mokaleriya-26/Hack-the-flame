@@ -44,9 +44,11 @@ _JS_SHELL_RE = re.compile(
 )
 _CHALLENGE_PAGE_RE = re.compile(
     r"(?:<title[^>]*>\s*(?:just\s+a\s+moment\.{0,3}|attention\s+required!?\s*\|\s*cloudflare|"
-    r"access\s+denied|404\s+not\s+found|page\s+not\s+found)\s*</title>|"
+    r"access\s+(?:denied|temporarily\s+restricted)|403\s*>\s*access\s+temporarily\s+restricted|"
+    r"404\s+not\s+found|page\s+not\s+found)\s*</title>|"
     r"_cf_chl_opt|cf-browser-verification|cf-turnstile|checking\s+your\s+browser\s+before\s+accessing|"
-    r"enable\s+javascript\s+and\s+cookies\s+to\s+continue)",
+    r"enable\s+javascript\s+and\s+cookies\s+to\s+continue|"
+    r"detected\s+unusually\s+high\s+request\s+activity|traffic\s+protection)",
     re.IGNORECASE,
 )
 _NEXT_TEXT_RE = re.compile(r"^\s*(?:next(?:\s+page)?|older|more\s+replies|›|»|→)\s*$", re.IGNORECASE)
@@ -271,6 +273,7 @@ class FetchedPage:
     pagination_truncated: bool = False
     cacheable: bool = True
     forbids_shared_cache: bool = False
+    challenge_kind: str | None = None
 
 
 class WebpageFetcher(Protocol):
@@ -686,7 +689,7 @@ class SafeWebpageFetcher:
                 )
                 notes.extend(page_notes)
 
-        forbids_shared = _response_forbids_shared_cache(response.headers) or (challenge_kind is not None)
+        forbids_shared = _response_forbids_shared_cache(response.headers) or (challenge_kind is not None) or (response.status_code in {401, 403})
         is_cacheable = (
             account is None
             and not login_detected
@@ -711,6 +714,7 @@ class SafeWebpageFetcher:
             pagination_truncated=pagination_truncated,
             cacheable=is_cacheable,
             forbids_shared_cache=forbids_shared,
+            challenge_kind=challenge_kind,
         )
 
         # Cache ONLY unauthenticated, non-login-gated, non-paginated, cacheable single-page responses.

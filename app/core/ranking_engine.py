@@ -193,6 +193,11 @@ _RELEASE_INDEX_PATH_RE = re.compile(
 )
 _EOL_POST_RE = re.compile(r"(?:support-of-[a-z0-9-]+-has-ended|\beol\b.*ended)", re.IGNORECASE)
 _PERSONAL_BLOG_HOST_RE = re.compile(r"(?:\.github\.io$|^dev\.to$|^medium\.com$|^hashnode\.dev$)", re.IGNORECASE)
+_LOW_AUTHORITY_AGGREGATOR_RE = re.compile(
+    r"(?:^forum\.|/forum/|\b(?:macroaxis|famousbirthdays|thefamousbirthdays|threads|facebook|quora|"
+    r"gurufocus|macrotrends|myheritage|answers)\.com\b)",
+    re.IGNORECASE,
+)
 _FILING_10K_QUERY_RE = re.compile(r"\b(?:10-?k|annual\s+report|full\s+year)\b", re.IGNORECASE)
 _FILING_10Q_CAND_RE = re.compile(r"(?:\b10-?q\b|form[-_]?10q|[-_/]q[1-3]\d{2}[-_/]|quarterly)", re.IGNORECASE)
 _SHORT_YEAR_TOKEN_RE = re.compile(r"\b(?:ar|fy|q[1-4])(\d{2})\b", re.IGNORECASE)
@@ -250,7 +255,9 @@ def _official_domain_match_boost(processed: ProcessedQuery, candidate: Candidate
     if subdomains & query_brand_tokens:
         return 0.10
     if _is_official_spec_host(hostname):
-        return 0.12
+        return 0.12 if processed.expanded_terms else 0.22
+    if hostname.endswith((".gov", ".edu")):
+        return 0.10 if processed.expanded_terms else 0.16
     return 0.0
 
 
@@ -567,9 +574,9 @@ class BM25RankingEngine:
                     # Do not blindly boost unrelated pages on an official domain (e.g. a press release
                     # that only mentions the brand name). Give full boost on strong direct query matches
                     # or when the candidate also matches the active role focus.
-                    if bm25_score >= 0.80 or (bm25_score >= 0.45 and (not processed_query.expanded_terms or role_score > 0.0)):
+                    if bm25_score >= 0.70 or (bm25_score >= 0.35 and (not processed_query.expanded_terms or role_score > 0.0)):
                         official_boost = base_official
-                    elif bm25_score >= 0.65:
+                    elif bm25_score >= 0.55:
                         official_boost = round(base_official * 0.4, 4)
             freshness = self.freshness_checker.assess(
                 content=doc_text,
@@ -679,9 +686,19 @@ class BM25RankingEngine:
             if query_is_ascii and host_lc in hosts_with_en and _NON_EN_LOCALE_PATH_RE.match(path_c):
                 version_adj -= 0.08
 
-            # Demote personal blog mirrors when an official specification/filing domain is present in the pool.
+            # Demote personal blog mirrors and low-authority aggregators/social/forums when an
+            # official specification/filing/.gov/.edu source is present in the pool.
             if has_official_spec and has_query_match and _PERSONAL_BLOG_HOST_RE.search(host_lc) and not _is_official_spec_host(host_lc):
                 version_adj -= 0.08
+            if has_official_spec and has_query_match and _LOW_AUTHORITY_AGGREGATOR_RE.search(candidate.url or "") and not _is_official_spec_host(host_lc):
+                version_adj -= 0.16
+
+            # Role-URL/title alignment tie-breaker when a role is active so distinct roles
+            # select distinct primary sources when role-specific evidence exists.
+            if processed_query.expanded_terms and has_query_match:
+                title_url_l = f"{candidate.title} {candidate.url}".lower()
+                if any(t.lower() in title_url_l for t in processed_query.expanded_terms):
+                    version_adj += 0.08
 
             # Filing-type & short fiscal-year mismatch penalties (e.g., 10-Q or ar03 when query asks for FY2023 10-K).
             cand_id_text = f"{candidate.url} {candidate.title}"

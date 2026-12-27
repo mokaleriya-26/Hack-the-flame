@@ -68,6 +68,33 @@ class InspectService:
                 self.version_tracker.record_unavailable(request.url, reason=exc.message)
             raise
 
+        challenge_kind = getattr(page, "challenge_kind", None)
+        if challenge_kind in {"cloudflare_challenge", "soft_error_page"} or (
+            page.status_code in {401, 403} and len(page.body) < 12_000 and challenge_kind is not None
+        ):
+            blocked_warnings = _dedupe_warnings(
+                [
+                    WarningItem(
+                        code="login_required",
+                        detail=f"Blocked by target site anti-bot challenge or error interstitial ({challenge_kind}).",
+                    ),
+                    WarningItem(
+                        code="partial",
+                        detail="No extractable content returned due to target site challenge/restriction.",
+                    ),
+                ]
+            )
+            trace_event(
+                "/inspect",
+                "blocked_challenge",
+                url=request.url,
+                query=request.query,
+                fetch_status=page.status_code,
+                challenge_kind=challenge_kind,
+                warnings=[w.code for w in blocked_warnings],
+            )
+            return InspectResponse(outline=[], warnings=blocked_warnings)
+
         version_warnings: list[WarningItem] = []
 
         # Extract once and reuse for both slice caching and query-ranked outline generation.

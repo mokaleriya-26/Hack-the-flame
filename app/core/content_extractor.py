@@ -2404,10 +2404,19 @@ class StructuredContentExtractor:
                     year_adj -= 2.2
 
             # Financial-statement precision: demote Index/TOC tables, boost numeric statement tables,
+            # separate Balance Sheet queries from Cash Flows / Fair Value notes,
             # and demote Note 1 accounting policies unless explicitly requested.
             fin_adj = 0.0
             if wants_fin_stmt and not wants_acct_policy:
                 wants_index = any(w in q_lower for w in ("index", "table of contents", "contents"))
+                wants_balance_sheet = bool(
+                    re.search(
+                        r"\b(?:balance\s+sheet|financial\s+position|property,?\s+plant\s+and\s+equipment|"
+                        r"pp&e|goodwill|inventories|total\s+assets|current\s+assets|liabilities|"
+                        r"shareholders'?\s+equity|stockholders'?\s+equity|deferred\s+tax)\b",
+                        q_lower,
+                    )
+                ) and not bool(re.search(r"\b(?:cash\s+flow|operating\s+activities|fair\s+value)\b", q_lower))
                 is_fin_toc = (
                     s.kind == "table"
                     and not wants_index
@@ -2422,7 +2431,27 @@ class StructuredContentExtractor:
                 if is_fin_toc:
                     fin_adj -= 4.0
                 elif s.kind == "table" and _FIN_NUMERIC_AMOUNT_RE.search(s.content):
-                    if _FIN_STMT_SLICE_RE.search(f"{s.title} {s.content[:300]}"):
+                    if wants_balance_sheet and re.search(
+                        r"\b(?:cash\s+flows?\s*[–—-]?\s*operating\s+activities|net\s+cash\s+provided\s+by|"
+                        r"reconcile\s+net\s+(?:earnings|income)\s+to\s+net\s+cash)\b",
+                        s.content,
+                        re.IGNORECASE,
+                    ):
+                        fin_adj -= 2.8
+                    elif wants_balance_sheet and re.search(
+                        r"\b(?:fair\s+value\s*\|\s*total\s+losses|total\s+losses|level\s+1\s*\|\s*level\s+2)\b",
+                        s.content,
+                        re.IGNORECASE,
+                    ):
+                        fin_adj -= 2.4
+                    elif wants_balance_sheet and re.search(
+                        r"\b(?:consolidated\s+(?:balance\s+sheets?|statements?\s+of\s+financial\s+position)|"
+                        r"total\s+assets|total\s+current\s+assets|property,?\s+plant\s+and\s+equipment,\s*net)\b",
+                        f"{s.title} {s.content}",
+                        re.IGNORECASE,
+                    ):
+                        fin_adj += 2.8
+                    elif _FIN_STMT_SLICE_RE.search(f"{s.title} {s.content[:300]}"):
                         fin_adj += 2.4
                     elif re.search(
                         r"\b(?:total\s+net\s+sales|total\s+revenue|net\s+income|total\s+assets|"
