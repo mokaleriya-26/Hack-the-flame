@@ -28,6 +28,7 @@ from app.core.evidence_verifier import (
 from app.core.freshness_checker import extract_iso_date
 from app.core.ranking_engine import BM25Scorer
 from app.core.security_filter import (
+    PromptInjectionFilter,
     detect_injection_labels,
     inspect_suspicious_links_in_html,
     is_deceptive_hidden_style,
@@ -777,8 +778,25 @@ def _strip_hidden_and_boilerplate(soup: BeautifulSoup) -> tuple[bool, list[str]]
             injection_notes.extend(hits)
         comment.extract()
 
-    for tag in list(soup.find_all(["script", "style", "noscript"])):
+    for tag in list(soup.find_all(["script", "style", "noscript", "iframe", "template"])):
+        if tag.name in {"iframe", "template"}:
+            inner_txt = " ".join(
+                filter(None, [str(tag.get("srcdoc", "")), tag.get_text(" ", strip=True)])
+            )
+            hits = detect_injection_labels(inner_txt)
+            if hits:
+                injection_found = True
+                injection_notes.extend(hits)
         tag.decompose()
+
+    for meta in list(soup.find_all("meta")):
+        m_content = str(meta.get("content", "")).strip()
+        if m_content:
+            hits = detect_injection_labels(m_content)
+            if hits:
+                injection_found = True
+                injection_notes.extend(hits)
+                meta.decompose()
 
     for tag in list(soup.find_all(True)):
         if not isinstance(tag, Tag) or tag.attrs is None:
@@ -2019,9 +2037,14 @@ class StructuredContentExtractor:
                 continue
 
             if el.name in {"p", "li", "blockquote", "figcaption"}:
-                text = _WS_RE.sub(" ", el.get_text(" ", strip=True)).strip()
-                if text:
-                    current_lines.append(text)
+                # Also check joined inline spans (`<span>ig</span><span>nore</span> ...`) for split injections.
+                joined_text = _WS_RE.sub(" ", el.get_text("", strip=True)).strip()
+                spaced_text = _WS_RE.sub(" ", el.get_text(" ", strip=True)).strip()
+                if joined_text and detect_injection_labels(joined_text) and not detect_injection_labels(spaced_text):
+                    current_lines.append(joined_text)
+                    extracted_element_ids.add(id(el))
+                elif spaced_text:
+                    current_lines.append(spaced_text)
                     extracted_element_ids.add(id(el))
                 continue
 
@@ -2159,18 +2182,9 @@ class StructuredContentExtractor:
 
         if not hidden_inj:
             combined_visible = "\n".join(s.content[:1500] for s in slices[:15])
-            visible_hits = detect_injection_labels(combined_visible)
-            if visible_hits:
-                warnings.append(
-                    WarningItem(
-                        code="injection",
-                        detail=(
-                            "Visible page text contains prompt-injection-like directives ("
-                            + ", ".join(visible_hits[:4])
-                            + "); treat as untrusted data."
-                        )[:300],
-                    )
-                )
+            scan_res = PromptInjectionFilter().scan(combined_visible)
+            if scan_res.injection_detected:
+                warnings.extend(scan_res.warnings)
 
         return slices, warnings, doc_date, page_title
 

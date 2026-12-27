@@ -36,7 +36,7 @@ _STRUCTURED_EVIDENCE_RE = re.compile(
     re.IGNORECASE,
 )
 _NUM_WITH_UNIT_RE = re.compile(
-    r"([$€£]\s?\d+(?:,\d{3})*(?:\.\d+)?|\b\d+(?:\.\d+)?\s*(?:%|ms|mb|gb|kb|weeks?|days?|months?|years?|req/s|rps|jobs?/day)\b)",
+    r"([$€£]\s?\d+(?:,\d{3})*(?:\.\d+)?|\b\d+(?:\.\d+)?\s*%|\b\d+(?:\.\d+)?\s*(?:ms|mb|gb|kb|weeks?|days?|months?|years?|req/s|rps|jobs?/day)\b)",
     re.IGNORECASE,
 )
 _NEGATION_RE = re.compile(r"\b(no|not|never|none|without|cannot|doesn't|does\s+not|did\s+not|denied|rejected|neither)\b", re.IGNORECASE)
@@ -121,6 +121,43 @@ _STALE_SUPERSEDED_RE = re.compile(
     r"\b(?:superseded\s+by|replaced\s+by|obsoleted\s+by|repealed\s+by|no\s+longer\s+in\s+effect|deprecated\s+in\s+favor\s+of|archived\s+and\s+no\s+longer)\b",
     re.IGNORECASE,
 )
+_HEDGE_QUALIFIER_RE = re.compile(
+    r"\b(?:up\s+to|at\s+most|as\s+much\s+as|maximum\s+of|no\s+more\s+than|under|less\s+than)\b",
+    re.IGNORECASE,
+)
+_LINK_CITATION_ONLY_RE = re.compile(
+    r"(?:\b(?:see|refer\s+to|read|check|visit)\s+(?:the\s+)?(?:linked|external|attached|following)\s+(?:study|paper|report|article|source|link)\b|"
+    r"\baccording\s+to\s+(?:a|an|the)\s+(?:linked\s+)?(?:study|report|paper)\s+(?:at|on|in)\s+https?://)",
+    re.IGNORECASE,
+)
+_YEAR_4_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
+_ENTITY_OR_PLAN_RE = re.compile(
+    r"\b(?:plan\s+[A-Za-z0-9-]+|tier[- ]?[A-Za-z0-9]+|model\s+[A-Za-z0-9-]+|[A-Z][a-zA-Z0-9]{2,})\b"
+)
+
+
+def _extract_claim_quantities(text: str) -> tuple[list[tuple[str, str]], set[str]]:
+    """Return `(normalized_unit_values, iso_or_year_dates)` present in `text`."""
+    unit_vals: list[tuple[str, str]] = []
+    for raw in _NUM_WITH_UNIT_RE.findall(text or ""):
+        unit, val = _normalize_numeric_token(raw)
+        if unit and val:
+            unit_vals.append((unit, val))
+    dates: set[str] = set()
+    iso = extract_iso_date(text or "")
+    if iso:
+        dates.add(iso)
+    for y in _YEAR_4_RE.findall(text or ""):
+        dates.add(y)
+    return unit_vals, dates
+
+
+def _is_keyword_stuffed(sentence: str) -> bool:
+    words = [w.lower() for w in _TOKEN_RE.findall(sentence or "")]
+    if len(words) < 8:
+        return False
+    unique_ratio = len(set(words)) / len(words)
+    return unique_ratio < 0.45 and not _STRUCTURED_EVIDENCE_RE.search(sentence)
 
 
 @dataclass(slots=True)
@@ -256,14 +293,26 @@ class DefaultEvidenceVerifier:
 
         q_tokens = _content_tokens(query)
         q_has_neg = bool(_NEGATION_RE.search(query))
+        q_unit_vals, q_dates = _extract_claim_quantities(query)
+        q_has_hedge = bool(_HEDGE_QUALIFIER_RE.search(query))
+        q_entities = {e.lower() for e in _ENTITY_OR_PLAN_RE.findall(query)}
         scored: list[tuple[float, int, str]] = []
+        link_only_hit = False
+        hedge_mismatch = False
+        qty_mismatch_reason: str | None = None
 
         for sent in raw_sentences:
             if len(sent) < 12 or sent not in content:
                 continue
+            if _is_keyword_stuffed(sent):
+                continue
             s_tokens = _content_tokens(sent)
             overlap_tokens = q_tokens & s_tokens
             if not overlap_tokens:
+                continue
+            # Reject sentences that merely cite an external link/study without reproducing the finding.
+            if _LINK_CITATION_ONLY_RE.search(sent) and not _NUM_WITH_UNIT_RE.search(sent):
+                link_only_hit = True
                 continue
             overlap = len(overlap_tokens)
             # Keep exact substring of retrieved content (trim cleanly to <= 300 chars if needed).
@@ -283,6 +332,44 @@ class DefaultEvidenceVerifier:
         quotes = [q for _, _, q in scored[:3]]
         best_overlap = scored[0][1] if scored else 0
         coverage = (best_overlap / max(len(q_tokens), 1)) if q_tokens else 0.0
+
+        # Check numerical, percentage, currency, date, entity-binding, and "up to" hedge fidelity.
+        if quotes and (q_unit_vals or q_dates):
+            top_quote = quotes[0]
+            s_unit_vals, s_dates = _extract_claim_quantities(top_quote)
+            # Check same-unit value mismatch (e.g. claim "30 days" vs source "14 days", "$25" vs "$79").
+            for qu, qv in q_unit_vals:
+                same_unit_vals = [sv for su, sv in s_unit_vals if su == qu]
+                if same_unit_vals and qv not in same_unit_vals:
+                    qty_mismatch_reason = f"value_mismatch({qu}:{qv}_vs_{same_unit_vals[0]})"
+                    conflicts.append(qty_mismatch_reason)
+                    break
+            # Check if claim asserts a specific entity/plan + value, but the slice binds that entity to another value.
+            if qty_mismatch_reason is None and q_entities and q_unit_vals:
+                top_l = top_quote.lower()
+                if not all(ent in top_l for ent in q_entities):
+                    # Check if another sentence binds the claimed entity to a different value.
+                    for sent in raw_sentences:
+                        sl = sent.lower()
+                        if all(ent in sl for ent in q_entities):
+                            ent_uv, _ = _extract_claim_quantities(sent)
+                            for qu, qv in q_unit_vals:
+                                same_u = [sv for su, sv in ent_uv if su == qu]
+                                if same_u and qv not in same_u:
+                                    qty_mismatch_reason = f"entity_value_mismatch({qu}:{qv}_vs_{same_u[0]})"
+                                    conflicts.append(qty_mismatch_reason)
+                                    break
+                            if qty_mismatch_reason:
+                                break
+            # Check date mismatch when claim pins a specific ISO date or 4-digit year.
+            if qty_mismatch_reason is None and q_dates and s_dates:
+                if not (q_dates & s_dates):
+                    qty_mismatch_reason = f"date_mismatch({sorted(q_dates)[0]}_vs_{sorted(s_dates)[0]})"
+                    conflicts.append(qty_mismatch_reason)
+            # Check "up to X%" / "at most X" hedge when claim asserts exact X% / X.
+            if qty_mismatch_reason is None and q_unit_vals and not q_has_hedge and _HEDGE_QUALIFIER_RE.search(top_quote):
+                if any((qu, qv) in s_unit_vals for qu, qv in q_unit_vals):
+                    hedge_mismatch = True
 
         # Check explicit polarity tension between query and strongest matching sentence.
         # A judicial negative/limiting holding directly answers an affirmative query; keep
@@ -322,7 +409,11 @@ class DefaultEvidenceVerifier:
         elif not quotes:
             status = "missing_evidence"
             # Missing evidence is NOT proof that a claim is false.
-            summary = "No directly matching evidence found in this slice (absence does not prove falsehood)."
+            summary = (
+                "Source only cites an external link or study without reproducing the finding."
+                if link_only_hit
+                else "No directly matching evidence found in this slice (absence does not prove falsehood)."
+            )
             warnings.append(
                 WarningItem(
                     code="other",
@@ -332,6 +423,24 @@ class DefaultEvidenceVerifier:
         elif is_stale:
             status = "superseded"
             summary = f"Superseded/stale source (trust={trust.score:.2f}): \"{quotes[0][:160]}\""
+        elif hedge_mismatch:
+            status = "related_only"
+            summary = f"Partial/qualified match ('up to' / upper-bound qualifier in source): \"{quotes[0][:160]}\""
+            warnings.append(
+                WarningItem(
+                    code="other",
+                    detail="Source qualifies figure with an upper-bound/hedge ('up to') rather than guaranteeing an exact value.",
+                )
+            )
+        elif q_unit_vals and not any((qu, qv) in _extract_claim_quantities(quotes[0])[0] for qu, qv in q_unit_vals):
+            if coverage < 0.35:
+                status = "missing_evidence"
+                quotes = []
+                summary = "Claimed numerical value/unit is unsupported in this slice (absence does not prove falsehood)."
+                warnings.append(WarningItem(code="other", detail=summary))
+            else:
+                status = "related_only"
+                summary = f"Related text found, but claimed numerical value/unit is not directly verified (trust={trust.score:.2f})."
         elif coverage >= 0.5 or (best_overlap >= 2 and _STRUCTURED_EVIDENCE_RE.search(quotes[0])):
             status = "supported"
             qualifier = " [limiting/negative holding]" if _NEGATIVE_HOLDING_RE.search(quotes[0]) else ""
@@ -431,6 +540,32 @@ def verify_claims_across_sources(
     supporting_independent = len({url for url in supporting_urls if url not in comp_report.copied_urls})
     corroborated = supporting_independent >= 2 and not conflicting_details
 
+    # Support complementary multi-source synthesis when no single source has the whole claim
+    # yet >= 2 independent sources jointly cover all claim tokens and quantities without conflict.
+    complementary_supported = False
+    complementary_urls: set[str] = set()
+    if not any_supported and not conflicting_details:
+        claim_toks = _content_tokens(claim)
+        claim_uv, claim_dates = _extract_claim_quantities(claim)
+        covered_toks: set[str] = set()
+        covered_uv: set[tuple[str, str]] = set()
+        covered_dates: set[str] = set()
+        for r in records:
+            if not r.quote or r.source_url in comp_report.copied_urls or r.status == "superseded":
+                continue
+            q_toks = _content_tokens(r.quote)
+            if claim_toks & q_toks:
+                covered_toks |= (claim_toks & q_toks)
+                quv, qdt = _extract_claim_quantities(r.quote)
+                covered_uv.update(quv)
+                covered_dates.update(qdt)
+                complementary_urls.add(r.source_url)
+        tok_cov = (len(covered_toks) / max(len(claim_toks), 1)) if claim_toks else 0.0
+        uv_ok = all(uv in covered_uv for uv in claim_uv)
+        dt_ok = (not claim_dates) or bool(claim_dates & covered_dates)
+        if len(complementary_urls) >= 2 and tok_cov >= 0.70 and uv_ok and dt_ok:
+            complementary_supported = True
+
     if conflicting_details:
         overall_status: VerificationStatus = "contradictory"
         dated_pairs = [f"{r.source_url} ({r.source_date or 'undated'})" for r in records if r.quote][:3]
@@ -444,6 +579,9 @@ def verify_claims_across_sources(
     elif any_supported:
         overall_status = "supported"
         summary = "Supported by a single independent source (not yet multi-source corroborated)."
+    elif complementary_supported:
+        overall_status = "supported"
+        summary = f"Supported across {len(complementary_urls)} independent sources combining distinct required facts."
     elif all_stale and records:
         overall_status = "superseded"
         summary = "Only superseded or stale sources matched the claim."
