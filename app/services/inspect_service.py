@@ -166,6 +166,9 @@ class InspectService:
             scan = self.security_filter.scan(titles_text, source_url=request.url)
             warnings.extend(scan.warnings)
 
+        if not slices and not warnings:
+            warnings.append(WarningItem(code="other", detail="No extractable content sections found on page."))
+
         deduped_warnings = _dedupe_warnings(warnings)
 
         # Guarantee strict 64 KiB contract cap by dropping lowest-ranked trailing slices.

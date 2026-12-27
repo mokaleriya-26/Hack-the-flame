@@ -2010,7 +2010,15 @@ class StructuredContentExtractor:
                     extracted_element_ids.add(id(el))
                 continue
 
-            if el.name in {"p", "li", "blockquote", "pre", "figcaption"}:
+            if el.name == "pre":
+                raw_code = el.get_text("\n", strip=False).strip("\r\n")
+                code_lines = [ln.rstrip() for ln in raw_code.splitlines()]
+                if any(ln.strip() for ln in code_lines):
+                    current_lines.append("```\n" + "\n".join(code_lines) + "\n```")
+                    extracted_element_ids.add(id(el))
+                continue
+
+            if el.name in {"p", "li", "blockquote", "figcaption"}:
                 text = _WS_RE.sub(" ", el.get_text(" ", strip=True)).strip()
                 if text:
                     current_lines.append(text)
@@ -2317,6 +2325,13 @@ class StructuredContentExtractor:
             norm_bm25 = (raw_bm25 / max_bm25) * 6.0 if max_bm25 > 0 else 0.0
             phrase_bonus = _phrase_overlap_bonus(query, s.title, s.content)
             has_relevance = raw_bm25 > 0.0 or phrase_bonus > 0.0 or not q_tokens
+            coverage_bonus = 0.0
+            if len(q_tokens) >= 2 and has_relevance:
+                slice_tok_set = set(_tokenize_for_outline(f"{s.title} {s.content[:5000]}"))
+                distinct_hits = sum(1 for qt in set(q_tokens) if qt in slice_tok_set)
+                cov_ratio = distinct_hits / len(set(q_tokens))
+                if cov_ratio >= 0.65:
+                    coverage_bonus = round(cov_ratio * 2.2, 4)
 
             # Structured numerical/legal/recall boost is gated on relevance so unrelated numbers don't dominate.
             evidence_bonus = _count_structured_evidence(f"{s.title}\n{s.content[:5000]}", query) if (has_relevance and (not wants_legal or is_legal_doc or not any(w in q_lower for w in ("holding", "court")))) else 0.0
@@ -2474,6 +2489,7 @@ class StructuredContentExtractor:
             total = (
                 norm_bm25
                 + phrase_bonus
+                + coverage_bonus
                 + evidence_bonus
                 + kind_bonus
                 + provenance_adj
