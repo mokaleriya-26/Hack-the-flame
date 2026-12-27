@@ -84,6 +84,8 @@ fi
 
 node --input-type=module <<'JS'
 import { mkdirSync, writeFileSync } from "node:fs";
+import nodeHttp from "node:http";
+import nodeHttps from "node:https";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -183,6 +185,227 @@ function saveBenchmarkReport(view, logDir = "logs") {
   return { jsonPath, mdPath, sanitized };
 }
 
+const RETRY_MAX_MS = 120_000;
+const RETRY_MAX_ATTEMPTS = 12;
+const RETRY_BASE_DELAY_MS = 500;
+const RETRY_MAX_DELAY_MS = 15_000;
+const TRANSIENT_STATUSES = new Set([500, 502, 503, 504]);
+const TRANSIENT_NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
+function extractErrorCode(error) {
+  return String(error?.cause?.code || error?.code || "").toUpperCase();
+}
+
+function isTlsErrorCode(code) {
+  if (!code) return false;
+  return (
+    code === "ERR_SSL_SSL/TLS_ALERT_BAD_RECORD_MAC" ||
+    code.startsWith("ERR_SSL_") ||
+    code.startsWith("ERR_TLS_")
+  );
+}
+
+function isTlsError(error) {
+  if (!error) return false;
+  const code = extractErrorCode(error);
+  if (isTlsErrorCode(code)) return true;
+  const msg = String(error?.cause?.message || error?.message || "").toLowerCase();
+  return (
+    msg.includes("bad record mac") ||
+    msg.includes("err_ssl_") ||
+    msg.includes("err_tls_")
+  );
+}
+
+function isTransientFetchError(error) {
+  if (!error) return false;
+  if (error.name === "TimeoutError" || error.name === "AbortError") return true;
+  const code = extractErrorCode(error);
+  if (isTlsErrorCode(code) || isTlsError(error) || TRANSIENT_NETWORK_CODES.has(code)) {
+    return true;
+  }
+  const msg = String(error.message || "").toLowerCase();
+  return error.name === "TypeError" && (msg.includes("fetch failed") || msg.includes("network"));
+}
+
+function backoffDelayMs(attempt, baseMs = RETRY_BASE_DELAY_MS, maxMs = RETRY_MAX_DELAY_MS) {
+  const exp = Math.min(maxMs, baseMs * 2 ** Math.min(attempt, 10));
+  const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(exp * 0.25)));
+  return exp + jitter;
+}
+
+function parseRetryAfterMs(retryHeader, nowMs = Date.now()) {
+  if (!retryHeader) return 1000;
+  if (/^\d+$/.test(retryHeader)) return Number(retryHeader) * 1000;
+  const parsedDate = Date.parse(retryHeader);
+  return Number.isNaN(parsedDate) ? 1000 : Math.max(0, parsedDate - nowMs);
+}
+
+function freshJsonRequest(targetUrl, { method, headers, body, timeoutMs = 30000 }) {
+  const u = new URL(targetUrl);
+  const mod = u.protocol === "https:" ? nodeHttps : nodeHttp;
+  const agent = new mod.Agent({ keepAlive: false });
+  return new Promise((resolve, reject) => {
+    const req = mod.request(
+      u,
+      { method, headers, agent, timeout: timeoutMs },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          agent.destroy();
+          reject(new TypeError("fetch failed: unexpected redirect"));
+          return;
+        }
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("error", (err) => {
+          agent.destroy();
+          reject(err);
+        });
+        res.on("end", () => {
+          agent.destroy();
+          const rawText = Buffer.concat(chunks).toString("utf8");
+          const retryAfter = res.headers["retry-after"];
+          resolve({
+            status,
+            ok: status >= 200 && status < 300,
+            headers: {
+              get(name) {
+                const key = String(name || "").toLowerCase();
+                if (key === "retry-after") return Array.isArray(retryAfter) ? retryAfter[0] ?? null : retryAfter ?? null;
+                const val = res.headers[key];
+                return Array.isArray(val) ? val[0] ?? null : val ?? null;
+              },
+            },
+            async json() {
+              return JSON.parse(rawText);
+            },
+          });
+        });
+      },
+    );
+    req.on("timeout", () => {
+      const err = new Error("The operation timed out.");
+      err.name = "TimeoutError";
+      req.destroy(err);
+    });
+    req.on("error", (err) => {
+      agent.destroy();
+      reject(err);
+    });
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
+async function requestWithRetry(targetUrl, options = {}) {
+  const {
+    method = "GET",
+    headers = {},
+    body = undefined,
+    retryMode = "none", // "none" | "rate_limit_only" | "idempotent"
+    timeoutMs = 30000,
+    maxAttempts = RETRY_MAX_ATTEMPTS,
+    maxMs = RETRY_MAX_MS,
+    baseDelayMs = RETRY_BASE_DELAY_MS,
+    label = targetUrl,
+    fetchImpl = fetch,
+    freshImpl = freshJsonRequest,
+    sleepImpl = sleep,
+    logError = (msg) => console.error(msg),
+  } = options;
+
+  const giveUpAt = Date.now() + maxMs;
+  let attempt = 0;
+  let useFreshConnection = false;
+
+  for (;;) {
+    attempt += 1;
+    let response;
+    let answer;
+    try {
+      const reqOptions = {
+        method,
+        headers,
+        body,
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
+      };
+      response = useFreshConnection
+        ? await freshImpl(targetUrl, { method, headers, body, timeoutMs })
+        : await fetchImpl(targetUrl, reqOptions);
+      try {
+        answer = await response.json();
+      } catch (bodyError) {
+        if (response.status === 429 || TRANSIENT_STATUSES.has(response.status)) {
+          answer = null;
+        } else {
+          throw bodyError;
+        }
+      }
+    } catch (error) {
+      const isTransient = isTransientFetchError(error);
+      const canRetry = retryMode === "idempotent" && isTransient && attempt < maxAttempts;
+      if (canRetry) {
+        const wait = backoffDelayMs(attempt - 1, baseDelayMs);
+        if (Date.now() + wait <= giveUpAt) {
+          useFreshConnection = true;
+          const reason = extractErrorCode(error) || error?.name || "network_error";
+          logError(`Transient request error on ${label} (attempt ${attempt}/${maxAttempts}): ${reason}; retrying on fresh connection in ${wait}ms`);
+          await sleepImpl(wait);
+          continue;
+        }
+      }
+      const code = extractErrorCode(error) || error?.message || "network_error";
+      const suffix =
+        retryMode === "rate_limit_only" && isTransient
+          ? " (not auto-retried to avoid duplicating an ambiguously accepted batch)"
+          : "";
+      const err = new Error(`Request to ${label} failed after ${attempt} attempt(s): ${code}${suffix}`);
+      err.cause = error;
+      throw err;
+    }
+
+    if (response.status === 429) {
+      const retry = response.headers.get("Retry-After");
+      const message = answer?.error?.message ?? "Benchmark request rate limit reached.";
+      const wait = parseRetryAfterMs(retry);
+      const canRetry429 = (retryMode === "idempotent" || retryMode === "rate_limit_only") && attempt < maxAttempts;
+      if (canRetry429 && Date.now() + wait <= giveUpAt) {
+        await sleepImpl(wait);
+        continue;
+      }
+      throw new Error(retry ? `${message} (Retry-After: ${retry})` : message);
+    }
+
+    if (retryMode === "idempotent" && TRANSIENT_STATUSES.has(response.status) && attempt < maxAttempts) {
+      const wait = backoffDelayMs(attempt - 1, baseDelayMs);
+      if (Date.now() + wait <= giveUpAt) {
+        logError(`Transient HTTP ${response.status} on ${label} (attempt ${attempt}/${maxAttempts}); retrying in ${wait}ms`);
+        await sleepImpl(wait);
+        continue;
+      }
+    }
+
+    if (!response.ok) {
+      throw new Error(answer?.error?.message ?? `Benchmark service returned HTTP ${response.status}`);
+    }
+    return answer;
+  }
+}
+
 const { PORT, QUERY, MODE, BENCHMARK_URL, ENGINE_NAME, NAME, TEAM_NAME, EMAIL, RESUME } = process.env;
 const contract = "agent-search/1";
 const engine = `http://127.0.0.1:${PORT}`;
@@ -257,82 +480,18 @@ async function play() {
     throw new Error("BENCHMARK_URL must use HTTPS unless it points to a loopback host");
   }
   let runKey;
-  const RETRY_MAX_MS = 120_000;
-  const RETRY_MAX_ATTEMPTS = 12;
-  const RETRY_BASE_DELAY_MS = 500;
-  const RETRY_MAX_DELAY_MS = 15_000;
-  const TRANSIENT_STATUSES = new Set([500, 502, 503, 504]);
-
-  function backoffDelayMs(attempt) {
-    const exp = Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * 2 ** Math.min(attempt, 10));
-    const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(exp * 0.25)));
-    return exp + jitter;
-  }
-
-  function isTransientFetchError(error) {
-    if (!error) return false;
-    if (error.name === "TimeoutError" || error.name === "AbortError") return true;
-    const msg = String(error.message || "").toLowerCase();
-    const code = String(error.cause?.code || error.code || "").toUpperCase();
-    if (["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ENOTFOUND", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"].includes(code)) {
-      return true;
-    }
-    return error.name === "TypeError" && (msg.includes("fetch failed") || msg.includes("network"));
-  }
-
-  async function request(path, data, retryStep = false) {
-    const giveUpAt = Date.now() + RETRY_MAX_MS;
-    let attempt = 0;
-    for (;;) {
-      attempt += 1;
-      let response;
-      try {
-        response = await fetch(new URL(path, service), {
-          method: data === undefined ? "GET" : "POST",
-          headers: { "Content-Type": "application/json", ...(runKey && { Authorization: `Bearer ${runKey}` }) },
-          body: data === undefined ? undefined : JSON.stringify(data),
-          redirect: "error",
-          signal: AbortSignal.timeout(30000),
-        });
-      } catch (error) {
-        if (retryStep && isTransientFetchError(error) && attempt < RETRY_MAX_ATTEMPTS) {
-          const wait = backoffDelayMs(attempt - 1);
-          if (Date.now() + wait <= giveUpAt) {
-            const reason = error?.cause?.code || error?.name || "network_error";
-            console.error(`Transient request error on ${path} (attempt ${attempt}/${RETRY_MAX_ATTEMPTS}): ${reason}; retrying in ${wait}ms`);
-            await sleep(wait);
-            continue;
-          }
-        }
-        throw new Error(`Request to ${path} failed after ${attempt} attempt(s): ${error?.cause?.code || error?.message || "network_error"}`);
-      }
-
-      const answer = await response.json().catch((error) => {
-        if (response.status === 429 || TRANSIENT_STATUSES.has(response.status)) return null;
-        throw error;
-      });
-      if (response.status === 429) {
-        const retry = response.headers.get("Retry-After");
-        const message = answer?.error?.message ?? "Benchmark request rate limit reached.";
-        const parsedDate = Date.parse(retry ?? "");
-        const wait = retry && /^\d+$/.test(retry) ? Number(retry) * 1000 : Number.isNaN(parsedDate) ? 1000 : Math.max(0, parsedDate - Date.now());
-        if (retryStep && attempt < RETRY_MAX_ATTEMPTS && Date.now() + wait <= giveUpAt) {
-          await sleep(wait);
-          continue;
-        }
-        throw new Error(retry ? `${message} (Retry-After: ${retry})` : message);
-      }
-      if (retryStep && TRANSIENT_STATUSES.has(response.status) && attempt < RETRY_MAX_ATTEMPTS) {
-        const wait = backoffDelayMs(attempt - 1);
-        if (Date.now() + wait <= giveUpAt) {
-          console.error(`Transient HTTP ${response.status} on ${path} (attempt ${attempt}/${RETRY_MAX_ATTEMPTS}); retrying in ${wait}ms`);
-          await sleep(wait);
-          continue;
-        }
-      }
-      if (!response.ok) throw new Error(answer?.error?.message ?? `Benchmark service returned HTTP ${response.status}`);
-      return answer;
-    }
+  async function request(path, data, retryMode = "none") {
+    return requestWithRetry(new URL(path, service).toString(), {
+      method: data === undefined ? "GET" : "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(runKey && { Authorization: `Bearer ${runKey}` }),
+      },
+      body: data === undefined ? undefined : JSON.stringify(data),
+      retryMode,
+      timeoutMs: 30000,
+      label: path,
+    });
   }
 
   let runId;
@@ -361,7 +520,10 @@ async function play() {
     const batchIds = new Set(batch.map((r) => r.callId));
     let step;
     try {
-      step = await request(path + "/steps", { replies: batch }, true);
+      // Never auto-replay a non-empty reply batch on ambiguous TLS/socket/5xx errors;
+      // only retry explicit HTTP 429 rate limits when replies are present.
+      const stepRetryMode = batch.length === 0 ? "idempotent" : "rate_limit_only";
+      step = await request(path + "/steps", { replies: batch }, stepRetryMode);
     } catch (error) {
       if (replies.length) {
         throw new Error(`${error.message} (${replies.length} pending repl${replies.length === 1 ? "y" : "ies"} preserved in memory; resume this run using the same private handle.)`);
@@ -391,7 +553,7 @@ async function play() {
     }
   }
   for (;;) {
-    const view = await request(path);
+    const view = await request(path, undefined, "idempotent");
     if (view.state === "graded" || view.state === "void") {
       try {
         const saved = saveBenchmarkReport(view);
@@ -418,16 +580,13 @@ async function fetchReport() {
   }
   const [runId, runKey] = RESUME.split(".");
   const path = `/v1/runs/${encodeURIComponent(runId)}`;
-  const response = await fetch(new URL(path, service), {
+  const view = await requestWithRetry(new URL(path, service).toString(), {
     method: "GET",
     headers: { Accept: "application/json", Authorization: `Bearer ${runKey}` },
-    redirect: "error",
-    signal: AbortSignal.timeout(30000),
+    retryMode: "idempotent",
+    timeoutMs: 30000,
+    label: path,
   });
-  const view = await response.json().catch(() => null);
-  if (!response.ok) {
-    throw new Error(view?.error?.message ?? `Benchmark service returned HTTP ${response.status}`);
-  }
   if (!view || typeof view !== "object") {
     throw new Error("Benchmark service returned an invalid report payload");
   }
