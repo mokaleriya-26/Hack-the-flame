@@ -3,13 +3,55 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 RUNNER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "run-benchmark.sh"
+
+
+def _find_usable_bash() -> str | None:
+    """Locate a usable Bash executable, skipping the WindowsApps WSL alias on Windows."""
+    if sys.platform != "win32":
+        return shutil.which("bash") or "bash"
+
+    candidates: list[str] = []
+    explicit = os.environ.get("GIT_BASH_PATH", "").strip()
+    if explicit:
+        candidates.append(explicit)
+
+    which_bash = shutil.which("bash")
+    if which_bash and "windowsapps" not in which_bash.lower():
+        candidates.append(which_bash)
+
+    for env_var, rel_parts in (
+        ("ProgramFiles", ("Git", "bin", "bash.exe")),
+        ("ProgramFiles(x86)", ("Git", "bin", "bash.exe")),
+        ("LocalAppData", ("Programs", "Git", "bin", "bash.exe")),
+    ):
+        base = os.environ.get(env_var, "").strip()
+        if base:
+            candidates.append(str(Path(base, *rel_parts)))
+
+    seen: set[str] = set()
+    for cand in candidates:
+        norm = os.path.normcase(os.path.normpath(cand))
+        if norm in seen or "windowsapps" in norm:
+            continue
+        seen.add(norm)
+        if not Path(cand).is_file():
+            continue
+        try:
+            probe = subprocess.run([cand, "--version"], text=True, capture_output=True, timeout=5)
+        except OSError:
+            continue
+        if probe.returncode == 0:
+            return cand
+    return None
 
 
 def _extract_runner_js() -> str:
@@ -20,7 +62,10 @@ def _extract_runner_js() -> str:
 
 
 def test_runner_bash_and_js_syntax_and_safety_contracts() -> None:
-    bash_check = subprocess.run(["bash", "-n", str(RUNNER_PATH)], text=True, capture_output=True, timeout=10)
+    bash_exe = _find_usable_bash()
+    if bash_exe is None:
+        pytest.skip("usable bash is not installed")
+    bash_check = subprocess.run([bash_exe, "-n", str(RUNNER_PATH)], text=True, capture_output=True, timeout=10)
     assert bash_check.returncode == 0, f"bash -n failed: {bash_check.stderr}"
 
     src = RUNNER_PATH.read_text(encoding="utf-8")
