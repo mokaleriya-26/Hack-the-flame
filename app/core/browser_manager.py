@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Protocol
@@ -64,11 +65,13 @@ class PlaywrightBrowserManager:
         max_html_bytes: int = 2_097_152,
         allow_private: bool = False,
         user_agent: str = "FlameAgentSearch/0.1",
+        max_concurrent: int = 2,
     ) -> None:
         self.timeout_seconds = timeout_seconds
         self.max_html_bytes = max_html_bytes
         self.allow_private = allow_private
         self.user_agent = user_agent
+        self._semaphore = asyncio.Semaphore(max(1, max_concurrent))
 
     async def render(
         self,
@@ -87,7 +90,7 @@ class PlaywrightBrowserManager:
 
         timeout_ms = int((timeout_seconds or self.timeout_seconds) * 1000)
         cookie_str = extra_cookie_header or (account.cookie if account else "")
-        async with async_playwright() as pw:
+        async with self._semaphore, async_playwright() as pw:
             browser = await pw.chromium.launch(headless=True)
             try:
                 context = await browser.new_context(user_agent=self.user_agent)

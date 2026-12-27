@@ -948,6 +948,32 @@ class CompositeSearchEngine:
         if not deduped_result:
             deduped_result = deduplicate_candidates(collected, limit=cap)
 
+        # Bounded SEC EDGAR filing discovery for financial/10-K/10-Q queries when no sec.gov
+        # filing already appears in top results (strictly skipped for direct `source.search_url`).
+        if (
+            succeeded_any
+            and source is None
+            and account is None
+            and self.http_client.sec_user_agent_contact
+            and not any("sec.gov" in (c.url or "").lower() for c in deduped_result[:5])
+        ):
+            from app.core.sec_edgar import SecEdgarSearchProvider, is_sec_financial_query
+
+            if is_sec_financial_query(base_query):
+                sec_provider = SecEdgarSearchProvider(self.http_client, timeout_seconds=4.5)
+                sec_items = await sec_provider.search(base_query, limit=3)
+                if sec_items:
+                    providers_called.append(sec_provider.name)
+                    interleaved_sec: list[CandidateDocument] = []
+                    for idx_s in range(max(len(collected), len(sec_items))):
+                        if idx_s < len(sec_items):
+                            interleaved_sec.append(sec_items[idx_s])
+                        if idx_s < len(collected):
+                            interleaved_sec.append(collected[idx_s])
+                    collected = interleaved_sec
+                    deduped_result = deduplicate_candidates(collected, limit=cap)
+                    stop_reason = f"{stop_reason}+sec_edgar"
+
         # P1.2: Conditional bounded role-aware discovery when primary results collapse onto a
         # narrow non-role topic (e.g. pricing-only results for engineering/security roles).
         if (

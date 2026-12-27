@@ -2359,7 +2359,7 @@ class StructuredContentExtractor:
                 is_dissent = bool(_LEGAL_DISSENT_CONCUR_HEADING_RE.search(s.title))
                 is_arg_heading = bool(_LEGAL_ARGUMENT_HEADING_RE.search(s.title))
 
-                if is_headnote:
+                if is_headnote and not (has_holding_sent and "syllabus" in s.title.lower()):
                     provenance_adj -= 1.8
                     legal_tag = " [Headnote]"
                 elif is_dissent and not wants_dissent:
@@ -2515,6 +2515,27 @@ class StructuredContentExtractor:
                             selected.append(s)
                             selected_ids.add(s.slice_id)
                         break
+
+            # 2b. Preserve multi-perspective diversity (finance/pricing, engineering/limits, security)
+            # when a query explicitly asks for multiple perspectives or a cross-functional review.
+            if any(k in q_lower for k in ("cross-functional", "finance", "security")) and (
+                sum(1 for k in ("finance", "pricing", "engineering", "security", "cross-functional") if k in q_lower) >= 2
+                or "cross-functional" in q_lower
+            ):
+                perspective_patterns = [
+                    re.compile(r"\b(?:pric(?:e|ing)|cost|billing|free\s+tier|gb-?seconds?|finance)\b", re.IGNORECASE),
+                    re.compile(r"\b(?:limit|timeout|memory|concurrency|cold\s+start|runtime|cpu|architecture|engineering)\b", re.IGNORECASE),
+                    re.compile(r"\b(?:security|isolation|iam|vpc|sandbox|encrypt|compliance|auth)\b", re.IGNORECASE),
+                ]
+                for pat in perspective_patterns:
+                    if any(pat.search(f"{s.title} {s.content[:1200]}") for s in selected):
+                        continue
+                    for _, s, _has_rel, is_bp, _ in scored:
+                        if not is_bp and s.slice_id not in selected_ids and pat.search(f"{s.title} {s.content[:1200]}"):
+                            if len(selected) < ceiling_k:
+                                selected.append(s)
+                                selected_ids.add(s.slice_id)
+                            break
 
             # 3. Fallback if query matched zero non-boilerplate slices.
             if not selected:

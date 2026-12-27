@@ -13,6 +13,7 @@ from app.core.security_filter import SecurityFilter, inspect_suspicious_url
 from app.core.source_comparator import ComparableSource, SourceComparator
 from app.services.exceptions import NotImplementedServiceError, ServiceError
 from app.utils.cache import SQLiteSearchCache, build_find_cache_key
+from app.utils.evidence_tracer import trace_event
 from app.utils.limits import fits_byte_limit
 
 logger = logging.getLogger("flame.services.find")
@@ -76,6 +77,13 @@ class FindService:
             cached = self.cache.get(cache_key)
             if cached is not None:
                 logger.info("POST /find cache hit")
+                trace_event(
+                    "/find",
+                    "cache_hit",
+                    original_query=request.query,
+                    role=request.role,
+                    results_count=len(cached.get("results", [])),
+                )
                 return FindResponse.model_validate(cached)
 
         candidate_limit = max(self.max_results * 2, min(self.max_candidates, 30))
@@ -138,6 +146,27 @@ class FindService:
         ordered_ranked = sorted(
             ranked[: self.max_results],
             key=lambda item: (1 if item.url in copied_urls else 0, -item.score),
+        )
+        providers_used = sorted({c.origin for c in candidates if c.origin})
+        subqueries_used = sorted(
+            {
+                str(c.metadata.get("subquery"))
+                for c in candidates
+                if isinstance(c.metadata, dict) and c.metadata.get("subquery")
+            }
+        )
+        trace_event(
+            "/find",
+            "completed",
+            original_query=request.query,
+            role=request.role,
+            providers=providers_used,
+            subqueries=subqueries_used,
+            raw_candidates=len(candidates),
+            ranked_urls=[
+                {"url": item.url, "score": item.score, "trust": item.trust}
+                for item in ordered_ranked
+            ],
         )
 
         results: list[FindResult] = []

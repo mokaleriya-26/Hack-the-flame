@@ -15,6 +15,7 @@ from app.services.exceptions import (
     ServiceError,
     SliceNotFoundError,
 )
+from app.utils.evidence_tracer import trace_event
 from app.utils.limits import ENDPOINT_BYTE_LIMITS, fits_byte_limit
 from app.utils.page_cache import SQLitePageCache
 
@@ -85,6 +86,13 @@ class OpenService:
             extracted = self.extractor.extract_slice(page=page, slice_id=request.slice_id)
             if extracted is None:
                 logger.info("Slice not found | url=%s | slice_id=%s", request.url, request.slice_id)
+                trace_event(
+                    "/open",
+                    "slice_not_found",
+                    url=request.url,
+                    slice_id=request.slice_id,
+                    fetch_status=page.status_code,
+                )
                 raise SliceNotFoundError(request.slice_id)
 
         content = extracted.content
@@ -163,4 +171,13 @@ class OpenService:
                     status_code=500,
                 )
 
+        trace_event(
+            "/open",
+            "completed",
+            url=request.url,
+            slice_id=request.slice_id,
+            kind=extracted.kind,
+            content_chars=len(candidate.content),
+            warnings=[w.code for w in candidate.warnings],
+        )
         return candidate

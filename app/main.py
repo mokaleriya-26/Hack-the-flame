@@ -23,6 +23,7 @@ from app.api.routes import find, inspect, open as open_route
 from app.api.schemas import ErrorDetail, ErrorResponse, HealthResponse
 from app.config import Settings, get_settings
 from app.services.exceptions import ServiceError
+from app.utils.evidence_tracer import reset_trace_context, set_trace_context
 from app.utils.logging import configure_logging
 
 _SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -81,6 +82,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         incoming_id = request.headers.get("X-Request-ID", "")
         request_id = incoming_id if _SAFE_REQUEST_ID_RE.match(incoming_id) else uuid.uuid4().hex[:12]
         request.state.request_id = request_id
+        trace_tokens = set_trace_context(request_id, enabled=cfg.enable_evidence_tracing)
         started = time.perf_counter()
 
         try:
@@ -94,7 +96,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 request.url.path,
                 duration_ms,
             )
+            reset_trace_context(trace_tokens)
             raise
+
+        reset_trace_context(trace_tokens)
 
         duration_ms = (time.perf_counter() - started) * 1000.0
         response.headers["X-Request-ID"] = request_id

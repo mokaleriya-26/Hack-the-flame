@@ -277,10 +277,12 @@ class LightweightQueryPlanner:
             else:
                 subqueries.clear()
 
-        # 5. Chained multi-fact clauses separated by semicolon / "as well as" / "and" / "from X to Y".
+        # 5. Chained multi-fact clauses separated by semicolon / "as well as" / "and" / "when" / "from X to Y".
         if not subqueries and (";" in primary or len(_meaningful_tokens(primary)) >= 5):
             has_conj = bool(re.search(r"(?:;|\bas\s+well\s+as\b|\balong\s+with\b|\bwhile\s+also\b|\band\s+also\b|\band\s+(?:what|when|how|which|who)\b)", primary, re.IGNORECASE))
             parts = [p.strip() for p in _AND_CLAUSE_RE.split(primary) if p.strip()]
+            if len(parts) < 2 and re.search(r"\s+\bwhen\b\s+", primary, re.IGNORECASE):
+                parts = [p.strip() for p in re.split(r"\s+\bwhen\b\s+", primary, maxsplit=1, flags=re.IGNORECASE) if p.strip()]
             both_substantive = len(parts) >= 2 and all(len(_meaningful_tokens(p)) >= 2 for p in parts[:2])
             if (has_conj or len(entities) >= 2 or both_substantive) and len(parts) >= 2:
                 shared_head = _shared_predicate_context(parts[0], parts[1]) if len(entities) >= 2 else ""

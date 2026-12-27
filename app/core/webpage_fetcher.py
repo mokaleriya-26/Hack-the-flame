@@ -42,6 +42,13 @@ _JS_SHELL_RE = re.compile(
     r"id=[\"'](?:root|app|__next|__nuxt)[\"']\s*>\s*</div>)",
     re.IGNORECASE,
 )
+_CHALLENGE_PAGE_RE = re.compile(
+    r"(?:<title[^>]*>\s*(?:just\s+a\s+moment\.{0,3}|attention\s+required!?\s*\|\s*cloudflare|"
+    r"access\s+denied|404\s+not\s+found|page\s+not\s+found)\s*</title>|"
+    r"_cf_chl_opt|cf-browser-verification|cf-turnstile|checking\s+your\s+browser\s+before\s+accessing|"
+    r"enable\s+javascript\s+and\s+cookies\s+to\s+continue)",
+    re.IGNORECASE,
+)
 _NEXT_TEXT_RE = re.compile(r"^\s*(?:next(?:\s+page)?|older|more\s+replies|›|»|→)\s*$", re.IGNORECASE)
 _USERNAME_FIELD_RE = re.compile(r"(?:user(?:name)?|email|e-mail|login|account|handle|identifier)", re.IGNORECASE)
 
@@ -91,6 +98,23 @@ def detect_login_wall(
         if meaningful_text and _LOGIN_TEXT_RE.search(meaningful_text) and len(meaningful_text) < 1800:
             return True
     return False
+
+
+def detect_challenge_or_error_page(html: str, status_code: int = 200) -> str | None:
+    """Detect Cloudflare/anti-bot interstitials and soft HTTP 200 error pages."""
+    if not html:
+        return None
+    if _CHALLENGE_PAGE_RE.search(html):
+        if "cloudflare" in html.lower() or "_cf_chl_opt" in html.lower() or "just a moment" in html.lower():
+            return "cloudflare_challenge"
+        soup = BeautifulSoup(html, "html.parser")
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
+        if len(soup.get_text(" ", strip=True)) < 1500:
+            return "soft_error_page"
+    if status_code >= 400:
+        return f"http_{status_code}"
+    return None
 
 
 def detect_js_shell(html: str) -> bool:
@@ -612,13 +636,21 @@ class SafeWebpageFetcher:
         used_browser = False
         extra_pages: list[tuple[str, bytes]] = []
         pagination_truncated = False
+        challenge_kind: str | None = None
 
         if is_html:
             html = response.text()
-            requires_browser = detect_js_shell(html)
+            challenge_kind = detect_challenge_or_error_page(html, response.status_code)
+            if challenge_kind is not None:
+                notes.append(f"Blocked or error interstitial detected ({challenge_kind}).")
+            requires_browser = False if challenge_kind else detect_js_shell(html)
 
             parsed_fin = urlparse(final_url)
-            skip_browser = bool(parsed_fin.username or parsed_fin.password) or "viewcontent.cgi" in (parsed_fin.path or "").lower()
+            skip_browser = (
+                challenge_kind is not None
+                or bool(parsed_fin.username or parsed_fin.password)
+                or "viewcontent.cgi" in (parsed_fin.path or "").lower()
+            )
             if (requires_browser or (login_detected and session_cookie)) and self.browser_manager is not None and not skip_browser:
                 try:
                     bw_timeout = min(timeout_seconds or 8.0, 8.0)
@@ -654,7 +686,7 @@ class SafeWebpageFetcher:
                 )
                 notes.extend(page_notes)
 
-        forbids_shared = _response_forbids_shared_cache(response.headers)
+        forbids_shared = _response_forbids_shared_cache(response.headers) or (challenge_kind is not None)
         is_cacheable = (
             account is None
             and not login_detected

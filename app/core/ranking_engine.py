@@ -181,8 +181,17 @@ _OFFICIAL_SPEC_HOSTS = frozenset(
         "go.dev",
         "ruby-lang.org",
         "djangoproject.com",
+        "law.cornell.edu",
+        "tile.loc.gov",
+        "oyez.org",
+        "courtlistener.com",
     }
 )
+_RELEASE_INDEX_PATH_RE = re.compile(
+    r"(?:/downloads?/releases?|/doc/devel/release|/chronology|/changes|/releases?/?$)",
+    re.IGNORECASE,
+)
+_EOL_POST_RE = re.compile(r"(?:support-of-[a-z0-9-]+-has-ended|\beol\b.*ended)", re.IGNORECASE)
 _PERSONAL_BLOG_HOST_RE = re.compile(r"(?:\.github\.io$|^dev\.to$|^medium\.com$|^hashnode\.dev$)", re.IGNORECASE)
 _FILING_10K_QUERY_RE = re.compile(r"\b(?:10-?k|annual\s+report|full\s+year)\b", re.IGNORECASE)
 _FILING_10Q_CAND_RE = re.compile(r"(?:\b10-?q\b|form[-_]?10q|[-_/]q[1-3]\d{2}[-_/]|quarterly)", re.IGNORECASE)
@@ -629,10 +638,12 @@ class BM25RankingEngine:
                 version_adj -= 0.14
                 superseded_penalized = True
             if wants_chronology and has_query_match:
-                if _CHRONOLOGY_URL_RE.search(path_c):
+                if _CHRONOLOGY_URL_RE.search(path_c) or _RELEASE_INDEX_PATH_RE.search(path_c):
                     version_adj += 0.08
                 elif _BLOG_INDEX_URL_RE.search(path_c):
                     version_adj -= 0.10
+                if _EOL_POST_RE.search(path_c) and processed_query.prefers_freshness:
+                    version_adj -= 0.12
             if processed_query.role and has_query_match and not wants_chronology:
                 role_l = processed_query.role.lower()
                 if any(k in role_l for k in ("engineer", "developer", "security", "sre", "architect")):

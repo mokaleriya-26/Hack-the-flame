@@ -8,6 +8,7 @@ from app.core.security_filter import SecurityFilter
 from app.core.version_tracker import PageVersionTracker
 from app.core.webpage_fetcher import WebpageFetcher
 from app.services.exceptions import NotImplementedServiceError, ServiceError
+from app.utils.evidence_tracer import trace_event
 from app.utils.limits import fits_byte_limit
 from app.utils.page_cache import SQLitePageCache
 
@@ -54,6 +55,14 @@ class InspectService:
         try:
             page = await self.fetcher.fetch(url=request.url, account=request.account)
         except ServiceError as exc:
+            trace_event(
+                "/inspect",
+                "fetch_failed",
+                url=request.url,
+                query=request.query,
+                status_code=exc.status_code,
+                failure_reason=exc.message,
+            )
             if self.version_tracker is not None and request.account is None:
                 # Preserve prior snapshot without overwriting it with empty content.
                 self.version_tracker.record_unavailable(request.url, reason=exc.message)
@@ -146,4 +155,18 @@ class InspectService:
                 message="/inspect response exceeded the 64 KiB contract limit.",
                 status_code=500,
             )
+        trace_event(
+            "/inspect",
+            "completed",
+            url=request.url,
+            query=request.query,
+            fetch_status=page.status_code,
+            from_cache=page.from_cache,
+            used_browser=page.used_browser,
+            selected_slices=[
+                {"slice_id": s.slice_id, "kind": s.kind, "title": s.title[:80], "tokens": s.tokens}
+                for s in slices
+            ],
+            warnings=[w.code for w in deduped_warnings],
+        )
         return response

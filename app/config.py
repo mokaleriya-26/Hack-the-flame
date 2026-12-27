@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     app_name: str = "Hack the Flame Agent Search Engine"
     app_env: Literal["development", "test", "production"] = "development"
     contract_version: str = "agent-search/1"
+    enable_evidence_tracing: bool = True
 
     host: str = "127.0.0.1"
     port: int = Field(default=8000, ge=1, le=65535)
