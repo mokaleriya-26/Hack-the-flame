@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import random
 import socket
 import ssl
 from dataclasses import dataclass
@@ -239,6 +241,7 @@ class SafeHttpClient:
         allow_private: bool = False,
         resolve_dns: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
+        max_transient_retries: int = 1,
     ) -> None:
         self.timeout_seconds = timeout_seconds
         self.max_bytes = max_bytes
@@ -248,6 +251,7 @@ class SafeHttpClient:
         self.allow_private = allow_private
         self.resolve_dns = resolve_dns
         self._transport = transport
+        self.max_transient_retries = max(0, max_transient_retries)
 
     def _build_client(self, timeout: float, *, cookies: httpx.Cookies | None = None) -> httpx.AsyncClient:
         # Explicitly use certifi's CA bundle so TLS works reliably on macOS & Windows.
@@ -375,16 +379,35 @@ class SafeHttpClient:
         cookie: str | None = None,
         cookie_allowed_origin: str | None = None,
         timeout_seconds: float | None = None,
+        max_retries: int | None = None,
     ) -> SafeHttpResponse:
-        return await self.request(
-            "GET",
-            url,
-            params=params,
-            headers=headers,
-            cookie=cookie,
-            cookie_allowed_origin=cookie_allowed_origin,
-            timeout_seconds=timeout_seconds,
-        )
+        retries = self.max_transient_retries if max_retries is None else max(0, max_retries)
+        attempt = 0
+        while True:
+            try:
+                resp = await self.request(
+                    "GET",
+                    url,
+                    params=params,
+                    headers=headers,
+                    cookie=cookie,
+                    cookie_allowed_origin=cookie_allowed_origin,
+                    timeout_seconds=timeout_seconds,
+                )
+            except (httpx.ConnectTimeout, httpx.ConnectError, httpx.RemoteProtocolError):
+                if attempt >= retries:
+                    raise
+                delay = min(1.0, 0.2 * (2**attempt)) + random.uniform(0.02, 0.12)
+                attempt += 1
+                await asyncio.sleep(delay)
+                continue
+
+            if resp.status_code in {502, 503, 504} and attempt < retries:
+                delay = min(1.0, 0.2 * (2**attempt)) + random.uniform(0.02, 0.12)
+                attempt += 1
+                await asyncio.sleep(delay)
+                continue
+            return resp
 
     async def post_json(
         self,

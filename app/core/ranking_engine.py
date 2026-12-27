@@ -166,6 +166,34 @@ def _url_path_tokens_text(url: str) -> str:
     return path
 
 
+_OFFICIAL_SPEC_HOSTS = frozenset(
+    {
+        "sec.gov",
+        "rfc-editor.org",
+        "datatracker.ietf.org",
+        "httpwg.org",
+        "iana.org",
+        "w3.org",
+        "peps.python.org",
+        "docs.python.org",
+        "postgresql.org",
+        "sqlite.org",
+        "go.dev",
+        "ruby-lang.org",
+        "djangoproject.com",
+    }
+)
+_PERSONAL_BLOG_HOST_RE = re.compile(r"(?:\.github\.io$|^dev\.to$|^medium\.com$|^hashnode\.dev$)", re.IGNORECASE)
+_FILING_10K_QUERY_RE = re.compile(r"\b(?:10-?k|annual\s+report|full\s+year)\b", re.IGNORECASE)
+_FILING_10Q_CAND_RE = re.compile(r"(?:\b10-?q\b|form[-_]?10q|[-_/]q[1-3]\d{2}[-_/]|quarterly)", re.IGNORECASE)
+_SHORT_YEAR_TOKEN_RE = re.compile(r"\b(?:ar|fy|q[1-4])(\d{2})\b", re.IGNORECASE)
+
+
+def _is_official_spec_host(hostname: str) -> bool:
+    h = hostname.lower().rstrip(".").lstrip("www.")
+    return any(h == dom or h.endswith("." + dom) for dom in _OFFICIAL_SPEC_HOSTS)
+
+
 def _official_domain_match_boost(processed: ProcessedQuery, candidate: CandidateDocument) -> float:
     """Boost official/primary product domains when the query names an entity/brand.
 
@@ -212,6 +240,8 @@ def _official_domain_match_boost(processed: ProcessedQuery, candidate: Candidate
     # Authentic open-source/project docs hosted on a matching subdomain (e.g. project.example.io).
     if subdomains & query_brand_tokens:
         return 0.10
+    if _is_official_spec_host(hostname):
+        return 0.12
     return 0.0
 
 
@@ -423,6 +453,13 @@ class BM25RankingEngine:
         ranked_items: list[tuple[tuple[float, float, str], RankedDocument]] = []
         latest_doc_versions = _latest_doc_versions_by_prefix(candidates)
         has_final_rfc = any(_FINAL_RFC_URL_RE.search((c.url or "").lower()) for c in candidates)
+        has_official_spec = any(
+            _is_official_spec_host((urlparse(c.url or "").hostname or "")) for c in candidates
+        )
+        wants_10k = bool(_FILING_10K_QUERY_RE.search(processed_query.normalized_query)) and not bool(
+            re.search(r"\b(?:10-?q|q[1-3]|quarter(?:ly)?)\b", processed_query.normalized_query, re.IGNORECASE)
+        )
+        query_4digit_years = [int(y) for y in _EDITION_YEAR_RE.findall(processed_query.normalized_query) if 1990 <= int(y) <= 2100]
         wants_draft = "draft" in processed_query.normalized_query.lower()
         wants_chronology = bool(_CHRONOLOGY_QUERY_RE.search(processed_query.normalized_query))
         wants_superseded = processed_query.is_historical or bool(_HISTORICAL_DOC_INTENT_RE.search(processed_query.normalized_query))
@@ -630,6 +667,20 @@ class BM25RankingEngine:
             host_lc = (parsed_c.hostname or "").lower().lstrip("www.")
             if query_is_ascii and host_lc in hosts_with_en and _NON_EN_LOCALE_PATH_RE.match(path_c):
                 version_adj -= 0.08
+
+            # Demote personal blog mirrors when an official specification/filing domain is present in the pool.
+            if has_official_spec and has_query_match and _PERSONAL_BLOG_HOST_RE.search(host_lc) and not _is_official_spec_host(host_lc):
+                version_adj -= 0.08
+
+            # Filing-type & short fiscal-year mismatch penalties (e.g., 10-Q or ar03 when query asks for FY2023 10-K).
+            cand_id_text = f"{candidate.url} {candidate.title}"
+            if wants_10k and has_query_match and _FILING_10Q_CAND_RE.search(cand_id_text):
+                version_adj -= 0.22
+            if query_4digit_years and has_query_match:
+                target_short_years = {y % 100 for y in query_4digit_years}
+                short_years = {int(m) for m in _SHORT_YEAR_TOKEN_RE.findall(cand_id_text)}
+                if short_years and not (short_years & target_short_years):
+                    version_adj -= 0.18
 
             # Keep suspicious lookalikes/wrappers/shorteners from beating clean primary/relevant
             # results via freshness, role, or quality noise.

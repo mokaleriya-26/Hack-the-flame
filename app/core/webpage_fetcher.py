@@ -246,6 +246,7 @@ class FetchedPage:
     extra_pages: list[tuple[str, bytes]] = field(default_factory=list)
     pagination_truncated: bool = False
     cacheable: bool = True
+    forbids_shared_cache: bool = False
 
 
 class WebpageFetcher(Protocol):
@@ -620,10 +621,11 @@ class SafeWebpageFetcher:
             skip_browser = bool(parsed_fin.username or parsed_fin.password) or "viewcontent.cgi" in (parsed_fin.path or "").lower()
             if (requires_browser or (login_detected and session_cookie)) and self.browser_manager is not None and not skip_browser:
                 try:
+                    bw_timeout = min(timeout_seconds or 8.0, 8.0)
                     rendered = await self.browser_manager.render(
                         final_url,
                         account=account,
-                        timeout_seconds=timeout_seconds,
+                        timeout_seconds=bw_timeout,
                         extra_cookie_header=session_cookie,
                     )
                     body = rendered.html.encode("utf-8", errors="replace")
@@ -642,21 +644,23 @@ class SafeWebpageFetcher:
 
             # Step 3: Follow safe same-origin pagination links on unlocked HTML pages.
             if not login_detected and not requires_browser and response.status_code == 200:
+                pag_timeout = min(timeout_seconds or self.http_client.timeout_seconds, 5.0)
                 extra_pages, pagination_truncated, page_notes = await self._follow_pagination(
                     final_url,
                     html,
                     cookie=session_cookie,
                     cookie_origin=cookie_origin or None,
-                    timeout_seconds=timeout_seconds,
+                    timeout_seconds=pag_timeout,
                 )
                 notes.extend(page_notes)
 
+        forbids_shared = _response_forbids_shared_cache(response.headers)
         is_cacheable = (
             account is None
             and not login_detected
             and not extra_pages
             and response.status_code == 200
-            and not _response_forbids_shared_cache(response.headers)
+            and not forbids_shared
         )
         page = FetchedPage(
             url=url,
@@ -674,6 +678,7 @@ class SafeWebpageFetcher:
             extra_pages=extra_pages,
             pagination_truncated=pagination_truncated,
             cacheable=is_cacheable,
+            forbids_shared_cache=forbids_shared,
         )
 
         # Cache ONLY unauthenticated, non-login-gated, non-paginated, cacheable single-page responses.

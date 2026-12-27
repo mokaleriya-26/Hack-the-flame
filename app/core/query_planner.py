@@ -13,7 +13,8 @@ _COMPARE_SPLIT_RE = re.compile(
     re.IGNORECASE,
 )
 _VS_SPLIT_RE = re.compile(r"\s+(?:vs\.?|versus)\s+", re.IGNORECASE)
-_AND_CLAUSE_RE = re.compile(r"\s+(?:and\s+also|as\s+well\s+as|along\s+with|while\s+also|combined\s+with|;\s*|and)\s+", re.IGNORECASE)
+_FROM_TO_SPLIT_RE = re.compile(r"^from\s+(.{6,}?)\s+to\s+(.{6,})$", re.IGNORECASE)
+_AND_CLAUSE_RE = re.compile(r"\s*(?:,\s*)?\b(?:and\s+also|as\s+well\s+as|along\s+with|while\s+also|combined\s+with|and)\b\s*|\s*;\s*", re.IGNORECASE)
 _MULTI_Q_SPLIT_RE = re.compile(r"\?\s+")
 
 _IDENTIFIER_RE = re.compile(
@@ -276,22 +277,33 @@ class LightweightQueryPlanner:
             else:
                 subqueries.clear()
 
-        # 5. Chained multi-fact clauses separated by semicolon / "as well as" / "and" with >= 2 entities or >= 7 words.
-        if not subqueries and (";" in primary or len(_meaningful_tokens(primary)) >= 6):
+        # 5. Chained multi-fact clauses separated by semicolon / "as well as" / "and" / "from X to Y".
+        if not subqueries and (";" in primary or len(_meaningful_tokens(primary)) >= 5):
             has_conj = bool(re.search(r"(?:;|\bas\s+well\s+as\b|\balong\s+with\b|\bwhile\s+also\b|\band\s+also\b|\band\s+(?:what|when|how|which|who)\b)", primary, re.IGNORECASE))
-            if has_conj or len(entities) >= 2:
-                parts = [p.strip() for p in _AND_CLAUSE_RE.split(primary) if p.strip()]
-                if len(parts) >= 2:
-                    shared_head = _shared_predicate_context(parts[0], parts[1]) if len(entities) >= 2 else ""
-                    shared_tail = _shared_tail_topic(parts[0], parts[1])
-                    candidate_sqs: list[SubQuery] = []
-                    for i, part in enumerate(parts):
-                        ctx = shared_tail if i == 0 else shared_head
-                        sq = _make_subquery(part, reason="multi_fact_clause", shared_context=ctx)
-                        if sq and sq.query.lower() != primary.lower():
-                            candidate_sqs.append(sq)
-                    if len(candidate_sqs) >= 2:
-                        subqueries = candidate_sqs[: self.max_subqueries]
+            parts = [p.strip() for p in _AND_CLAUSE_RE.split(primary) if p.strip()]
+            both_substantive = len(parts) >= 2 and all(len(_meaningful_tokens(p)) >= 2 for p in parts[:2])
+            if (has_conj or len(entities) >= 2 or both_substantive) and len(parts) >= 2:
+                shared_head = _shared_predicate_context(parts[0], parts[1]) if len(entities) >= 2 else ""
+                shared_tail = _shared_tail_topic(parts[0], parts[1])
+                candidate_sqs: list[SubQuery] = []
+                for i, part in enumerate(parts):
+                    ctx = shared_tail if i == 0 else shared_head
+                    sq = _make_subquery(part, reason="multi_fact_clause", shared_context=ctx)
+                    if sq and sq.query.lower() != primary.lower():
+                        candidate_sqs.append(sq)
+                if len(candidate_sqs) >= 2:
+                    subqueries = candidate_sqs[: self.max_subqueries]
+                    reason = "multi_fact_clause"
+
+        if not subqueries:
+            ft_match = _FROM_TO_SPLIT_RE.match(primary.rstrip(" ?"))
+            if ft_match:
+                p_from, p_to = _clean_text(ft_match.group(1)), _clean_text(ft_match.group(2))
+                if len(_meaningful_tokens(p_from)) >= 2 and len(_meaningful_tokens(p_to)) >= 2:
+                    sq1 = _make_subquery(p_from, reason="multi_fact_clause")
+                    sq2 = _make_subquery(p_to, reason="multi_fact_clause")
+                    if sq1 and sq2:
+                        subqueries = [sq1, sq2]
                         reason = "multi_fact_clause"
 
         # 6. Sequential bridge questions with an embedded relative, participial, or prepositional clause

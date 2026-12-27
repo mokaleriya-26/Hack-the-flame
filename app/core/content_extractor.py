@@ -556,7 +556,20 @@ def _extract_table_chunks(table: Tag) -> tuple[str, list[tuple[str, str]]]:
     if not grid:
         return caption, []
 
-    raw_header_row_count = len(_expand_tr_list_to_grid(thead_trs, table)) if thead_trs else 1
+    if thead_trs:
+        raw_header_row_count = len(_expand_tr_list_to_grid(thead_trs, table))
+    else:
+        leading_th_trs: list[Tag] = []
+        for tr in body_trs[:3]:
+            cells = [c for c in tr.find_all(["th", "td"], recursive=False)]
+            if cells and all(c.name == "th" for c in cells):
+                leading_th_trs.append(tr)
+            else:
+                break
+        if leading_th_trs and len(leading_th_trs) < len(body_trs):
+            raw_header_row_count = len(_expand_tr_list_to_grid(leading_th_trs, table))
+        else:
+            raw_header_row_count = 1
     grid = _compress_table_grid(grid, span_grid, header_row_count=raw_header_row_count)
     if not grid:
         return caption, []
